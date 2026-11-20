@@ -1,0 +1,97 @@
+"""Bounded retries and safe diagnostics for external model requests."""
+
+import logging
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+
+import httpx
+
+
+logger = logging.getLogger(__name__)
+MAX_ATTEMPTS = 3
+RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
+LABELS = {"embedding": "嵌入模型", "generation": "回答生成模型", "rerank": "重排模型"}
+
+
+class ModelServiceError(Exception):
+    def __init__(self, stage: str, code: str, message: str, retryable: bool, upstream_status: int | None = None):
+        super().__init__(message)
+        self.stage = stage
+        self.code = code
+        self.retryable = retryable
+        self.upstream_status = upstream_status
+
+    def public_details(self) -> dict:
+        return {"stage": self.stage, "code": self.code, "message": str(self),
+                "retryable": self.retryable, "upstream_status": self.upstream_status}
+
+
+def invalid_response(stage: str, reason: str) -> ModelServiceError:
+    # Log a fixed reason, never the upstream body, prompt, image or API key.
+    logger.warning("Invalid model response stage=%s reason=%s", stage, reason)
+    return ModelServiceError(stage, "invalid_response", LABELS[stage] + "返回的内容不完整或格式异常，请重试。", True)
+
+
+def _failure(stage: str, exc: httpx.HTTPError) -> ModelServiceError:
+    label = LABELS[stage]
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in {401, 403}:
+            return ModelServiceError(stage, "authentication_failed", f"{label}认证失败（HTTP {status}），请检查服务器上的模型 API Key 与访问权限。", False, status)
+        if status == 402:
+            return ModelServiceError(stage, "quota_exhausted", f"{label}额度或余额不足（HTTP 402），请在模型服务商控制台检查。", False, status)
+        if status == 404:
+            return ModelServiceError(stage, "model_not_found", f"{label}接口或模型不存在（HTTP 404），请检查模型名称和服务地址。", False, status)
+        if status == 429:
+            return ModelServiceError(stage, "rate_limited", f"{label}请求受限（HTTP 429），请稍后重试或检查服务商配额。", True, status)
+        return ModelServiceError(stage, "upstream_error", f"{label}服务返回 HTTP {status}，" + ("请稍后重试。" if status in RETRY_STATUSES else "请检查模型与输入格式配置。"), status in RETRY_STATUSES, status)
+    if isinstance(exc, httpx.TimeoutException):
+        return ModelServiceError(stage, "timeout", label + "请求超时，请稍后重试。", True)
+    return ModelServiceError(stage, "connection_error", label + "网络连接失败，请检查服务器网络后重试。", True)
+
+
+def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
+    delay = .4 * 2 ** (attempt - 1)
+    value = response.headers.get("Retry-After", "") if response is not None else ""
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            seconds = 0
+    return max(delay, seconds)
+
+
+def request_model(send: Callable[[httpx.Timeout], httpx.Response], *, stage: str, model: str,
+                  budget_seconds: float = 60, attempt_timeout: float = 30) -> httpx.Response:
+    """At most three attempts, with one time budget including retry delays."""
+    deadline = time.monotonic() + budget_seconds
+    failure = ModelServiceError(stage, "timeout", LABELS[stage] + "请求超时，请稍后重试。", True)
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        response = None
+        try:
+            timeout = httpx.Timeout(min(remaining, attempt_timeout), connect=min(remaining, 5))
+            response = send(timeout)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPError as exc:
+            failure = _failure(stage, exc)
+            response = exc.response if isinstance(exc, httpx.HTTPStatusError) else response
+            request_id = (response.headers.get("x-request-id") or response.headers.get("x-siliconcloud-trace-id", "")) if response is not None else ""
+            request_id = re.sub(r"[^a-zA-Z0-9_-]", "", request_id)[:100]
+            logger.warning("Model request failed stage=%s model=%s attempt=%d status=%s error=%s request_id=%s",
+                           stage, model, attempt, failure.upstream_status, type(exc).__name__, request_id)
+            delay = _retry_delay(response, attempt)
+            if response is not None:
+                response.close()
+            if not failure.retryable or attempt == MAX_ATTEMPTS or delay >= deadline - time.monotonic():
+                break
+            time.sleep(delay)
+    raise failure from None

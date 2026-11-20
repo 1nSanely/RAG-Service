@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>知识库工作台</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/theme.css?v=20261118">
+  <link rel="stylesheet" href="/static/workbench.css?v=20261120.3">
+  <script src="/static/workbench.js?v=20261120.3" defer></script>
+</head>
+<body>
+  <section id="account-gate" class="account-gate" role="main" aria-labelledby="account-heading">
+    <div class="account-panel panel">
+      <div class="account-brand"><span class="brand-mark" aria-hidden="true">K</span><strong>RAG 知识库</strong></div>
+      <h1 id="account-heading">登录知识库</h1>
+      <p id="account-status" class="account-status" role="status">正在连接服务…</p>
+      <form id="account-form" hidden>
+        <label for="account-username" class="field-label">用户名</label>
+        <input id="account-username" name="username" maxlength="32" minlength="2" autocomplete="username" required>
+        <label for="account-password" class="field-label">密码</label>
+        <input id="account-password" name="password" type="password" minlength="8" maxlength="128" autocomplete="current-password" required>
+        <p id="account-error" class="field-error" role="alert" hidden></p>
+        <button type="submit" id="account-submit" class="primary-button">登录</button>
+        <button type="button" id="account-switch" class="text-button">注册账号</button>
+      </form>
+      <button type="button" id="account-retry" class="secondary-button" hidden>重新连接</button>
+    </div>
+  </section>
+  <a class="skip-link" href="#main" hidden>跳转到内容</a>
+  <aside class="sidebar" id="sidebar" hidden>
+    <a class="brand" href="#workbench"><span class="brand-mark" aria-hidden="true">K</span><span>知识库<span class="brand-subtitle">RAG WORKSPACE</span></span></a>
+    <nav aria-label="主要导航">
+      <a href="#workbench" class="nav-link active" data-view="workbench"><span class="nav-symbol" aria-hidden="true">▤</span>文档入库与管理</a>
+      <a href="#search" class="nav-link" data-view="search"><span class="nav-symbol" aria-hidden="true">⌕</span>知识检索</a>
+      <a href="#knowledge" class="nav-link" data-view="knowledge"><span class="nav-symbol" aria-hidden="true">▦</span>知识库管理</a>
+      <a href="#guide" class="nav-link" data-view="guide"><span class="nav-symbol" aria-hidden="true">?</span>使用指南</a>
+      <a href="#api" class="nav-link" data-view="api"><span class="nav-symbol code-symbol" aria-hidden="true">{ }</span>接口参考</a>
+    </nav>
+    <div id="search-sidebar" class="search-sidebar" hidden>
+      <button type="button" class="new-search-button" id="new-search"><span aria-hidden="true">＋</span>新建检索</button>
+      <div class="sidebar-section-label">最近检索 <span id="history-count"></span></div>
+      <div id="search-history" class="search-history"><p class="sidebar-placeholder">发起提问后，在这里回看检索。</p></div>
+    </div>
+  </aside>
+
+  <div class="workspace" id="workspace" hidden>
+    <header class="topbar">
+      <span class="topbar-title" id="breadcrumb">文档入库与管理</span>
+      <form id="knowledge-form" class="knowledge-form">
+        <label for="knowledge-base">当前知识库</label>
+        <select id="knowledge-base" class="workspace-select" name="knowledge_base_id" required aria-label="当前知识库" disabled><option value="">正在加载…</option></select>
+        <button type="button" class="small-button" id="manage-knowledge">管理</button>
+        <button type="button" class="small-button" id="header-access" hidden>访问凭证</button>
+      </form>
+      <details id="account-menu" class="account-menu" hidden>
+        <summary id="account-name"></summary>
+        <div class="account-menu-actions">
+          <button type="button" id="account-logout">退出登录</button>
+        </div>
+      </details>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <div id="page-alert" class="notice error-notice" role="alert" hidden></div>
+      <section id="view-knowledge" class="view knowledge-view" hidden>
+        <div class="page-heading"><div><h1>知识库管理</h1><p>按项目或业务组织资料，选择知识库后上传文档和提问。</p></div><button type="button" id="create-knowledge" class="primary-button">＋ 创建知识库</button></div>
+        <div class="knowledge-list-heading"><span id="knowledge-total">正在读取知识库</span><button type="button" id="refresh-knowledge" class="text-button">刷新列表 ↻</button></div>
+        <div id="knowledge-list" class="knowledge-grid" aria-live="polite"></div>
+      </section>
+      <section id="view-workbench" class="view">
+        <div class="page-heading">
+          <div><h1>文档入库与管理</h1><p>上传资料，保留结构，并通过检索结果定位到原文。</p></div>
+          <button type="button" class="secondary-button" id="refresh-button">刷新状态 <span aria-hidden="true">↻</span></button>
+        </div>
+
+        <div class="stats-grid" aria-label="当前知识库概况">
+          <div class="stat"><span class="stat-label">已入库文档</span><strong id="stat-documents">—</strong><span class="stat-note" id="stat-processing">正在读取知识库</span></div>
+          <div class="stat"><span class="stat-label">可检索分块</span><strong id="stat-chunks">—</strong><span class="stat-note">保留元素与原文引用</span></div>
+          <div class="stat model-stat"><span class="stat-label">当前嵌入模型</span><strong id="stat-model">正在读取</strong><span class="stat-note" id="stat-dimensions">用于文档和查询的向量化</span></div>
+          <div class="stat capability-stat">
+            <span class="stat-label">回答与图片理解</span>
+            <dl class="capability-states" aria-live="polite">
+              <div><dt>回答生成</dt><dd id="stat-generation" class="status-pill">读取中</dd></div>
+              <div><dt>图片与扫描页理解</dt><dd id="stat-vision" class="status-pill">读取中</dd></div>
+            </dl>
+          </div>
+        </div>
+
+        <div class="ingestion-grid">
+          <section class="panel upload-panel" aria-labelledby="upload-title">
+            <div class="panel-heading"><div><h2 id="upload-title">添加文档</h2><p>解析、分块和向量化会在上传后自动执行。</p></div></div>
+            <form id="upload-form">
+              <input type="file" id="document-file" accept=".docx,.pdf,.xlsx,.pptx" class="visually-hidden">
+              <label for="document-file" id="dropzone" class="dropzone" tabindex="0">
+                <span class="upload-symbol" aria-hidden="true">↑</span>
+                <strong id="file-label">拖拽文件到此处，或<span>选择文件</span></strong>
+                <span class="dropzone-note" id="upload-limit">DOCX · PDF · XLSX · PPTX</span>
+              </label>
+              <details class="advanced-options"><summary>更新已有文档</summary><label for="update-document-id">原文档 ID</label><input id="update-document-id" placeholder="填写 document_id，新文件留空" autocomplete="off"><p>文件内容变化时建立新版本，处理完成后发布。</p></details>
+              <div class="upload-footer"><span id="upload-destination">将添加到 default 知识库</span><button class="primary-button" id="upload-button" type="submit" disabled>上传并入库 <span aria-hidden="true">↗</span></button></div>
+            </form>
+            <div id="upload-progress" class="upload-progress" aria-live="polite" hidden>
+              <div class="progress-heading"><strong id="upload-status-title">正在上传</strong><span id="upload-status-detail"></span></div>
+              <ol class="stage-list" id="stage-list"><li>接收文件</li><li>解析内容</li><li>建立索引</li><li>可以检索</li></ol>
+              <p id="upload-status-message"></p>
+              <button class="text-button" type="button" id="view-upload" hidden>查看解析结果 →</button>
+            </div>
+          </section>
+
+          <aside class="panel getting-started">
+            <h2>第一次使用</h2>
+            <ol class="getting-started-list">
+              <li><strong>上传资料</strong><p>选择文件，使用上方的知识库标识归集文档。</p></li>
+              <li><strong>等待可以检索</strong><p>文档列表会自动更新解析进度和处理结果。</p></li>
+              <li><strong>提问并核对原文</strong><p>在知识检索中描述问题，打开来源查看对应内容。</p></li>
+            </ol>
+            <a class="text-link" href="#search">前往知识检索 <span aria-hidden="true">→</span></a>
+          </aside>
+        </div>
+
+        <section class="panel library-panel" aria-labelledby="library-title">
+          <div class="panel-heading">
+            <div><h2 id="library-title">文档库 <span id="document-total" class="count-label" aria-live="polite"></span></h2><p>查看处理状态、结构目录，以及标准 JSON 和 Markdown。</p></div>
+            <form id="document-search-form" class="document-search" role="search" aria-label="搜索文档库">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5"/><path d="m12.2 12.2 4 4"/></svg>
+              <label for="document-name-query" class="visually-hidden">搜索文档名</label>
+              <input id="document-name-query" type="search" placeholder="输入文件名或关键词" maxlength="256" autocomplete="off" spellcheck="false" aria-controls="document-rows">
+              <button type="button" class="icon-button" id="clear-document-search" aria-label="清除文档搜索" title="清除" hidden>×</button>
+            </form>
+          </div>
+          <div class="table-container"><table class="document-table"><thead><tr><th scope="col">文档</th><th scope="col">处理状态</th><th scope="col">解析结果</th><th scope="col">更新时间</th><th scope="col"><span class="visually-hidden">操作</span></th></tr></thead><tbody id="document-rows"></tbody></table></div>
+          <div id="library-empty" class="empty-state" hidden><strong>这个知识库还没有文档</strong><p>上传一份资料，解析完成后就可以开始检索。</p></div>
+          <div id="library-no-matches" class="empty-state" hidden><strong>未找到匹配的文档</strong><p>试试更短的关键词，或清除搜索。</p></div>
+          <div class="pagination" id="pagination" hidden><span id="pagination-label"></span><div><button type="button" class="small-button" id="previous-page">上一页</button><button type="button" class="small-button" id="next-page">下一页</button></div></div>
+        </section>
+      </section>
+
+      <section id="view-search" class="view" hidden>
+        <div class="chat-workspace">
+          <div class="chat-toolbar"><div><h1 id="conversation-title">新的检索</h1></div><div class="chat-toolbar-actions"><details id="conversation-menu" class="conversation-menu" hidden><summary aria-label="当前对话操作" title="当前对话操作">⋯</summary><div class="conversation-menu-items"><button type="button" id="rename-conversation">重命名</button><button type="button" id="delete-conversation" class="danger-text">删除对话</button></div></details><button type="button" class="context-toggle new-search-top" id="new-search-top" aria-label="新建检索" title="新建检索">＋<span>新建</span></button><button type="button" class="context-toggle" id="context-toggle" aria-controls="search-context" aria-expanded="false"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2.5" y="3" width="15" height="14" rx="2"/><path d="M12 3v14"/></svg>检索详情</button></div></div>
+          <div id="chat-scroll" class="chat-scroll">
+            <div id="search-empty" class="chat-welcome">
+              <span class="welcome-mark" aria-hidden="true">K<span>✦</span></span>
+              <h2>从一个问题开始</h2>
+              <p class="welcome-description">输入问题或选择示例，点击结果中的引用可查看原文。</p>
+              <div class="welcome-examples">
+                <button type="button" data-query="不锈钢板厚 2 毫米时推荐多大功率？"><span class="example-icon" aria-hidden="true">⌘</span><strong>查找工艺参数</strong><span>材料规格、功率与工艺要求</span><i aria-hidden="true">↗</i></button>
+                <button type="button" data-query="冷却系统应该如何维护？"><span class="example-icon" aria-hidden="true">◇</span><strong>了解维护要求</strong><span>操作规范与设备维护说明</span><i aria-hidden="true">↗</i></button>
+                <button type="button" data-query="文档中有哪些重要的技术要求？"><span class="example-icon" aria-hidden="true">▤</span><strong>梳理技术要求</strong><span>查阅相关条款与原文依据</span><i aria-hidden="true">↗</i></button>
+              </div>
+            </div>
+            <div id="conversation-messages" class="conversation-messages" aria-label="检索记录" aria-live="polite" aria-relevant="additions"></div>
+          </div>
+          <div class="composer-area">
+            <form id="search-form" class="chat-composer">
+              <label for="search-query" class="visually-hidden">向知识库提问</label>
+              <textarea id="search-query" rows="1" maxlength="4000" required placeholder="向知识库提问，查找文档中的内容…"></textarea>
+              <div class="composer-footer"><div class="composer-tools"><label for="search-mode" class="visually-hidden">结果形式</label><select id="search-mode" class="workspace-select"><option value="search">原文检索</option><option value="answer" id="answer-option" disabled>带引用的回答</option></select><button type="button" id="search-settings" class="composer-settings" title="设置检索方式、数量和内容类型"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M3 5h14M3 15h14M7 2v6m6 4v6"/></svg><span id="composer-settings-label">混合检索 · 5 条 · 全部类型</span></button></div><div class="composer-submit"><button id="stop-search" class="stop-search" type="button" hidden>停止</button><button type="submit" id="search-button" class="send-button" aria-label="发送问题" title="发送问题（Enter）"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M10 16V4m-5 5 5-5 5 5"/></svg><span class="send-spinner" aria-hidden="true"></span></button></div></div>
+            </form>
+            <p class="composer-note" id="answer-hint">每次提问独立检索当前知识库 · Enter 发送，Shift + Enter 换行</p>
+          </div>
+        </div>
+        <button type="button" id="context-backdrop" class="context-backdrop" aria-label="关闭检索详情" hidden></button>
+        <aside id="search-context" class="search-context" aria-labelledby="context-title" hidden>
+          <div class="context-header"><div><h2 id="context-title">检索详情</h2><p>设置范围，核对资料来源</p></div><button type="button" id="close-context" class="icon-button" aria-label="关闭检索详情">×</button></div>
+          <div class="context-body">
+            <section class="context-section"><div class="context-section-heading"><h3>知识空间</h3><span class="context-live"><span></span><span id="context-health-label">正在连接</span></span></div><strong id="context-knowledge" class="context-knowledge">default</strong><div class="context-metrics"><div><strong id="context-documents">—</strong><span>已入库文档</span></div><div><strong id="context-chunks">—</strong><span>可检索分块</span></div></div></section>
+            <section id="retrieval-settings" class="context-section">
+              <h3>检索设置</h3>
+              <div class="context-settings">
+                <div class="setting-wide"><label for="retrieval-method">检索方式</label>
+                  <select id="retrieval-method" class="workspace-select" form="search-form" aria-describedby="retrieval-method-note"><option value="hybrid">混合检索（推荐）</option><option value="bm25">BM25 关键词检索</option><option value="vector">向量语义检索</option></select>
+                  <p class="context-note" id="retrieval-method-note">结合语义与关键词匹配，合并两路排名。</p>
+                </div>
+                <label>返回数量（1–20）<input id="search-count" type="number" inputmode="numeric" min="1" max="20" step="1" value="5" required form="search-form"></label>
+                <label>内容类型<select id="search-type" class="workspace-select" form="search-form"><option value="">全部类型</option><option value="paragraph">文字段落</option><option value="table">表格</option><option value="image">图片</option></select></label>
+                <label class="setting-wide">每路候选数量<select id="candidate-count" class="workspace-select" form="search-form"><option value="50">50 条</option><option value="100">100 条</option><option value="200">200 条</option></select></label>
+                <div class="setting-wide rerank-option"><label class="rerank-setting" for="search-rerank"><span>模型重排</span><input type="checkbox" id="search-rerank" form="search-form" aria-describedby="rerank-note" checked disabled></label>
+                  <p class="context-note" id="rerank-note">重排模型状态正在读取。</p>
+                </div>
+              </div>
+            </section>
+            <section class="context-section"><div class="context-section-heading"><h3>本次检索</h3><span id="context-result-count" class="context-count">尚未提问</span></div><p id="context-query" class="context-query">发起提问后，查看命中片段和原文位置。</p><p id="context-result-meta" class="context-note"></p><div id="context-sources" class="context-sources"></div></section>
+            <section id="selected-source" class="context-section" hidden><div class="context-section-heading"><h3>来源定位</h3><span id="source-number" class="context-count"></span></div><h4 id="source-filename" class="source-filename"></h4><p id="source-section" class="source-section"></p><dl id="source-metadata" class="source-metadata"></dl><div id="source-locations" class="source-locations"></div><details class="source-text"><summary>查看完整命中片段</summary><p id="source-text"></p></details><div class="source-actions"><button type="button" id="source-preview" class="small-button">查看原文 ↗</button><button type="button" id="source-download" class="text-button">下载原文件</button></div><details class="source-json"><summary>元素与片段引用</summary><pre id="source-spans"></pre></details></section>
+            <section class="context-section context-models"><h3>模型状态</h3><dl><dt>语义检索</dt><dd id="context-embedding">正在读取</dd><dt>候选重排</dt><dd id="context-rerank">正在读取</dd><dt>回答生成</dt><dd id="context-generation">正在读取</dd><dt>图片入库理解</dt><dd id="context-vision">正在读取</dd></dl></section>
+          </div>
+        </aside>
+      </section>
+
+      <section id="view-guide" class="view guide-view" hidden>
+        <div class="page-heading"><div><h1>使用指南</h1><p>从上传文件到核对来源，按下面的步骤完成一次检索。</p></div></div>
+        <div class="guide-layout">
+          <div class="guide-column" aria-label="使用步骤">
+            <section class="panel guide-section">
+              <h2><span class="guide-step-index" aria-hidden="true">01</span>选择或创建知识库</h2>
+              <p>顶部的<strong>当前知识库</strong>决定本次上传和检索的范围。第一次使用可以直接选择默认知识库。</p>
+              <p>所有登录用户都可以管理共享知识库及库内文档。在<strong>知识库管理</strong>中可创建知识库、编辑名称和说明，查看文档、分块和未完成任务的数量。</p>
+              <details class="guide-extra"><summary>删除知识库时会怎样？</summary><p>等入库任务结束后，输入库名确认删除。该库的文档、历史版本、解析资产和向量会一起移除。删除当前库后会切换到默认库。默认库支持编辑并受删除保护。</p></details>
+              <a href="#knowledge" class="text-link">管理知识库 →</a>
+            </section>
+            <section class="panel guide-section">
+              <h2><span class="guide-step-index" aria-hidden="true">02</span>上传并管理文档</h2>
+              <p>在<strong>文档入库与管理</strong>选择文件，点击<strong>上传并入库</strong>。页面会自动更新进度，状态变为<strong>可检索</strong>后，就能在同一个知识库中提问。</p>
+              <dl class="status-explanation">
+                <div><dt><span class="status-pill queued">排队中</span></dt><dd>已接收，等待处理</dd></div>
+                <div><dt><span class="status-pill processing">处理中</span></dt><dd>正在解析或建立索引</dd></div>
+                <div><dt><span class="status-pill indexed">可检索</span></dt><dd>已发布到知识库</dd></div>
+                <div><dt><span class="status-pill failed">处理失败</span></dt><dd>查看原因后重新提交</dd></div>
+              </dl>
+              <details class="guide-extra"><summary>如何更新或删除已有文档？</summary>
+                <p>在文档列表打开「查看解析」，点击「复制文档 ID」。在同一知识库展开<strong>更新已有文档</strong>，填入 ID 后上传修订文件。新版本发布后即可检索。</p>
+                <p>入库任务结束后，可在文档列表中点击<strong>删除</strong>。确认后会移除原文件、历史版本、解析结果和向量。</p>
+              </details>
+              <a href="#workbench" class="text-link">上传和管理文档 →</a>
+            </section>
+            <section class="panel guide-section">
+              <h2><span class="guide-step-index" aria-hidden="true">03</span>检索内容并查看来源</h2>
+              <ol class="guide-steps">
+                <li><strong>提问。</strong>在知识检索中输入问题，按 Enter 发送，Shift + Enter 换行。每次提问独立检索当前库。</li>
+                <li><strong>选择结果形式。</strong>「原文检索」显示命中片段。启用生成模型时，默认使用「带引用的回答」并附上来源。</li>
+                <li><strong>核对原文。</strong>点击引用编号或命中片段，打开来源详情。点击「查看原文」定位命中位置，也可下载原文件。</li>
+              </ol>
+              <details class="guide-extra"><summary>如何选择检索方式和返回数量？</summary>
+                <ul class="guide-steps">
+                  <li><strong>混合检索</strong>分别用向量和关键词召回，再用 RRF 合并排名。</li>
+                  <li><strong>BM25 关键词检索</strong>适合查型号、编号和参数。<strong>向量语义检索</strong>使用当前嵌入模型匹配片段，配置语义模型时适合模糊描述和近义表达。</li>
+                  <li>在「检索详情」中选择内容类型和每路候选数量。「返回数量」可填写 <strong>1–20 的整数</strong>，默认 5 条，控制最终返回的片段数。</li>
+                  <li>启用「模型重排」后，系统会对召回的候选再次排序。来源详情列出召回通道和本次排序分数。</li>
+                </ul>
+              </details>
+              <details class="guide-extra"><summary>如何回看、改名或删除对话？</summary>
+                <p>在桌面版左侧「最近检索」选择对话，可回看问题、回答和来源。悬停或聚焦对话可以改名或删除，也可用标题栏的「⋯」菜单管理当前对话。点击「新建检索」开始新对话。</p>
+                <p id="guide-account-history">对话保存在服务端，按登录账号和知识库展示。在其他浏览器登录同一账号也能查看。每个知识库显示最近 20 组对话，每组加载最近 20 次提问。</p>
+                <p id="guide-local-history" hidden>单用户模式下，对话保存在当前浏览器的本地存储中。各知识库合计最多保留 20 组对话，每组最多 20 次提问。清除该站点的数据会移除这些记录。</p>
+                <p>删除对话会移除该对话和消息。删除正在生成的对话时，页面会结束对这次回答的等待。</p>
+              </details>
+              <a href="#search" class="text-link">开始一次检索 →</a>
+            </section>
+          </div>
+          <aside class="guide-column" aria-label="格式与配置参考">
+            <section class="panel guide-section">
+              <h2>四类文档如何定位</h2>
+              <div class="table-container"><table class="guide-table">
+                <thead><tr><th scope="col">格式</th><th scope="col">解析内容</th><th scope="col">定位方式</th></tr></thead>
+                <tbody>
+                  <tr><th scope="row">Word / DOCX</th><td>正文、标题、表格、内嵌图片</td><td>正文块与 XML 路径</td></tr>
+                  <tr><th scope="row">PDF</th><td>分栏文字、线框表格、对齐数值表、图片与扫描页</td><td>页码和 BBox，原始页面上用蓝框标出命中位置</td></tr>
+                  <tr><th scope="row">Excel / XLSX</th><td>单元格、公式、合并关系、图片</td><td>工作表和单元格范围</td></tr>
+                  <tr><th scope="row">PPT / PPTX</th><td>文本框、表格、图片、常规分组</td><td>幻灯片、形状和 BBox</td></tr>
+                </tbody>
+              </table></div>
+              <p class="field-note">PDF、已渲染的 Word 和 PPT 可切换「原始页面」和「提取内容」。启用整页预览后，Word 和 PPT 首次打开时会生成页面图片。翻页后可点「定位命中」返回。Excel 按工作表展示提取内容。旧版 DOC、XLS、PPT 需转换后上传。</p>
+            </section>
+            <section class="panel guide-section">
+              <h2>模型与账号</h2>
+              <p id="guide-model-state">模型状态正在读取。</p>
+              <details class="guide-extra"><summary>查看模型配置与服务访问方式</summary>
+                <p><strong>回答生成</strong>根据检索结果生成带引用的回答，使用 <code>RAG_CHAT_MODEL</code> 和 <code>RAG_CHAT_API_KEY</code>。</p>
+                <p><strong>图片与扫描页理解</strong>在入库时提取图像文字和描述，供后续检索使用。相关配置为 <code>RAG_VISION_MODEL</code> 和 <code>RAG_VISION_API_KEY</code>。</p>
+                <p>接口参考可使用当前登录会话。部署者配置服务密钥后，自动化客户端也可通过 <code>X-API-Key</code> 请求头访问接口。</p>
+              </details>
+            </section>
+            <section class="panel guide-section">
+              <h2>通过接口集成</h2>
+              <ol class="guide-steps">
+                <li>在「接口参考」展开接口，点击 <strong>Try it out</strong>，填参数后点 <strong>Execute</strong> 执行实际请求。</li>
+                <li>用 <code>POST /v1/documents</code> 上传文件。更新已有文档时传入 <code>document_id</code>，再通过返回的 <code>status_url</code> 等待状态变为 <code>indexed</code>。</li>
+                <li>用 <code>GET /v1/documents/{document_id}/elements</code> 读取已解析的元素，或调用 <code>POST /v1/search</code> 检索。限定文档时，把文档 ID 放进 <code>filters.document_ids</code>。</li>
+                <li>使用 <code>preview_uri</code> 预览来源，用 <code>source_uri</code> 读取原文件。</li>
+              </ol>
+              <a href="#api" class="text-link">查看接口参数与调试示例 →</a>
+            </section>
+          </aside>
+        </div>
+      </section>
+
+      <section id="view-api" class="view api-view" hidden>
+        <div class="page-heading"><div><h1>接口参考</h1><p>查看中文参数说明，展开接口后使用 Try it out 发起请求。</p></div><a class="secondary-button" href="/openapi.json" target="_blank" rel="noopener">OpenAPI JSON ↗</a></div>
+        <div class="notice">上传接口返回 202 后，通过任务状态接口等待 <code>indexed</code>，再调用检索。接口调试会实际执行上传、查询和模型调用。</div>
+        <iframe id="api-frame" class="api-frame" title="交互式接口参考"></iframe>
+      </section>
+    </main>
+  </div>
+
+  <dialog id="access-dialog" class="access-dialog">
+    <form id="access-form"><div class="dialog-heading"><h2>服务访问凭证</h2><button class="icon-button" type="button" id="close-access" aria-label="关闭">×</button></div><p>填写服务器配置的 RAG_API_KEY。凭证保存在当前浏览器标签页的会话中。</p><label for="access-key" class="field-label">服务 API Key</label><input id="access-key" type="password" autocomplete="off" placeholder="填写服务访问凭证"><p id="access-error" class="field-error" role="alert"></p><div class="dialog-actions"><button type="button" class="secondary-button" id="clear-access">清除凭证</button><button type="submit" class="primary-button">保存并连接</button></div></form>
+  </dialog>
+
+  <dialog id="knowledge-dialog" class="knowledge-dialog" aria-labelledby="knowledge-dialog-title">
+    <form id="knowledge-edit-form"><div class="dialog-heading"><h2 id="knowledge-dialog-title">创建知识库</h2><button class="icon-button" type="button" id="close-knowledge-dialog" aria-label="关闭知识库编辑">×</button></div><p class="dialog-description">为一组相关资料命名，上传和检索时从列表中选择。</p><label for="knowledge-name" class="field-label">知识库名称</label><input id="knowledge-name" maxlength="80" required placeholder="例如：设备手册、项目技术资料" autocomplete="off"><label for="knowledge-description" class="field-label">说明（可选）</label><textarea id="knowledge-description" rows="3" maxlength="1000" placeholder="描述这个知识库的用途或内容范围"></textarea><p id="knowledge-edit-id" class="field-note" hidden></p><p id="knowledge-edit-error" class="field-error" role="alert"></p><div class="dialog-actions"><button type="button" id="cancel-knowledge-edit" class="secondary-button">取消</button><button type="submit" id="save-knowledge" class="primary-button">创建知识库</button></div></form>
+  </dialog>
+
+  <dialog id="delete-knowledge-dialog" class="knowledge-dialog" aria-labelledby="delete-knowledge-title">
+    <form id="delete-knowledge-form"><div class="dialog-heading"><h2 id="delete-knowledge-title">删除知识库</h2><button class="icon-button" type="button" id="close-delete-knowledge" aria-label="关闭删除确认">×</button></div><p id="delete-knowledge-description" class="deletion-description"></p><div class="notice error-notice">将永久删除该库的文档、全部历史版本、解析图片、预览与向量，无法撤销。</div><label for="delete-knowledge-confirm" class="field-label">输入知识库名称以确认</label><input id="delete-knowledge-confirm" autocomplete="off" required><p id="delete-knowledge-error" class="field-error" role="alert"></p><div class="dialog-actions"><button type="button" id="cancel-delete-knowledge" class="secondary-button">取消</button><button type="submit" id="delete-knowledge-submit" class="danger-button" disabled>确认删除</button></div></form>
+  </dialog>
+
+  <dialog id="delete-document-dialog" class="knowledge-dialog" aria-labelledby="delete-document-title">
+    <form id="delete-document-form"><div class="dialog-heading"><h2 id="delete-document-title">删除文档</h2><button class="icon-button" type="button" id="close-delete-document" aria-label="关闭文档删除确认">×</button></div><p id="delete-document-description" class="deletion-description"></p><p id="delete-document-identity" class="field-note"></p><div class="notice error-notice">将永久删除此文档的全部历史版本、解析文件、图片、预览及向量，无法撤销。</div><p id="delete-document-error" class="field-error" role="alert"></p><div class="dialog-actions"><button type="button" id="cancel-delete-document" class="secondary-button">取消</button><button type="submit" id="delete-document-submit" class="danger-button">确认删除</button></div></form>
+  </dialog>
+
+  <dialog id="conversation-dialog" class="knowledge-dialog" aria-labelledby="conversation-dialog-title">
+    <form id="conversation-edit-form"><div class="dialog-heading"><h2 id="conversation-dialog-title">重命名对话</h2><button class="icon-button" type="button" id="close-conversation-dialog" aria-label="关闭对话操作">×</button></div><p id="conversation-dialog-description" class="dialog-description"></p><div id="conversation-name-field"><label for="conversation-name" class="field-label">对话名称</label><input id="conversation-name" maxlength="120" autocomplete="off" placeholder="输入对话名称"></div><p id="conversation-edit-error" class="field-error" role="alert"></p><div class="dialog-actions"><button type="button" id="cancel-conversation-edit" class="secondary-button">取消</button><button type="submit" id="save-conversation" class="primary-button">保存名称</button></div></form>
+  </dialog>
+
+  <dialog id="inspector" class="inspector" aria-labelledby="inspector-title" aria-describedby="inspector-subtitle">
+    <div class="inspector-heading">
+      <span id="inspector-format" class="file-type" aria-hidden="true"></span>
+      <div class="inspector-heading-text"><h2 id="inspector-title">文档解析结果</h2><p id="inspector-subtitle"></p></div>
+      <button type="button" id="close-inspector" class="icon-button" aria-label="关闭文档查看器">×</button>
+    </div>
+    <div class="inspector-tools">
+      <div id="inspector-tabs" class="inspector-tabs" role="tablist" aria-label="查看内容"></div>
+      <div id="preview-toolbar" class="preview-toolbar" role="group" aria-label="原文阅读工具" hidden>
+        <div id="preview-modes" class="preview-modes" role="group" aria-label="显示方式" hidden>
+          <button type="button" id="preview-original" aria-pressed="true">原始页面</button>
+          <button type="button" id="preview-reading" aria-pressed="false">提取内容</button>
+        </div>
+        <div id="preview-pager" class="preview-pager" hidden>
+          <button type="button" id="preview-prev" aria-label="上一页" title="上一页">‹</button>
+          <select id="preview-page" aria-label="选择预览位置"></select><span id="preview-total"></span>
+          <button type="button" id="preview-next" aria-label="下一页" title="下一页">›</button>
+        </div>
+        <button type="button" id="preview-locate" class="text-button" hidden>定位命中</button>
+      </div>
+    </div>
+    <div id="inspector-message" class="inspector-message" role="status"></div>
+    <iframe id="preview-frame" title="原文预览" sandbox="" hidden></iframe>
+    <pre id="inspector-code" class="inspector-code" hidden></pre>
+    <div class="inspector-footer"><button id="copy-document-id" class="text-button" type="button">复制文档 ID</button><button id="inspector-download" class="secondary-button" type="button">下载原文件</button></div>
+  </dialog>
+  <div id="toast" class="toast" role="status" hidden></div>
+</body>
+</html>

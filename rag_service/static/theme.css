@@ -1,0 +1,23 @@
+:root {
+  color-scheme: light;
+  --font-ui: "Inter", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", Consolas, "Microsoft YaHei UI", monospace;
+  --text-meta: .75rem;
+  --text-small: .8125rem;
+  --text-body: .875rem;
+  --text-reading: .9375rem;
+  --ink: #18283e;
+  --body: #324359;
+  --muted: #526277;
+  --line: #d7dfe8;
+  --control-line: #a7b5c5;
+  --surface: #fff;
+  --subtle: #f4f7fa;
+  --canvas: #f1f4f8;
+  --accent: #294bb5;
+  --accent-soft: #edf2ff;
+  --success: #186347;
+  --danger: #a3333b;
+  --warning: #79551a;
+  --panel-radius: 10px;
+}
