@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!pyproject.toml
+!rag_service/
+!rag_service/**
+**/__pycache__/
+**/*.py[cod]

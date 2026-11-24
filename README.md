@@ -28,6 +28,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_service.ps1
 
 启动后注册或登录账号，即可上传文档、查看处理状态、检索内容并打开原文。[知识库工作台](http://127.0.0.1:8000/docs) · [接口参考](http://127.0.0.1:8000/api-docs) · [健康检查](http://127.0.0.1:8000/health)
 
+## Docker Compose 启动
+
+启动 Docker 的 Linux 引擎后，在项目目录执行以下命令。
+
+```powershell
+docker compose up -d --build
+docker compose ps
+```
+
+容器版默认监听本机 `18000` 端口，使用独立的命名卷保存 SQLite、原文和解析资产。镜像内置 LibreOffice 与中文字体。启动后可以注册账号，通过工作台上传文件并验证检索和原文预览。[容器工作台](http://localhost:18000/docs) · [健康检查](http://localhost:18000/health)
+
+| 配置 | 默认值 | 用途 |
+| --- | --- | --- |
+| `RAG_DOCKER_PORT` | `18000` | 宿主机访问端口 |
+| `RAG_IMPORT_DIR` | `./data/imports` | 只读挂载到 `/imports` 的宿主机资料目录 |
+| `RAG_PYTHON_IMAGE` | `python:3.11-slim-bookworm` | 构建使用的 Python 基础镜像，可指定已拉取的兼容镜像 |
+| `RAG_DOCKER_ENV_FILE` | `.env.docker` | 容器专用的可选环境变量文件 |
+
+容器默认使用本地文本向量。需要接入云模型时，将对应的模型配置写入 `.env.docker`，再执行 `docker compose up -d` 应用配置。用 `docker compose logs rag` 查看运行日志，用 `docker compose stop` 停止服务并保留命名卷。
+
 ## 页面功能与使用
 
 工作台提供五个入口。
