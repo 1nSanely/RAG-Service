@@ -4,6 +4,8 @@ const $ = (id) => document.getElementById(id);
 const views = { workbench: "文档入库与管理", search: "知识检索", knowledge: "知识库管理", guide: "使用指南", api: "接口参考" };
 const HISTORY_KEY = "rag-search-history-v1";
 const HISTORY_MAX_CHARS = 1500000;
+const UPLOAD_CONCURRENCY = 2;
+const UPLOAD_POLL_CONCURRENCY = 4;
 let historyStorageWarned = false;
 const accountEvents = "BroadcastChannel" in window ? new BroadcastChannel("rag-account-session") : null;
 const state = {
@@ -20,9 +22,11 @@ const state = {
   deletingDocument: null,
   documentDeleting: false,
   documentDeleteVersion: 0,
-  file: null,
-  busy: false,
-  lastUpload: null,
+  selectedFiles: [],
+  uploads: [],
+  uploading: false,
+  uploadPolling: false,
+  imageRetries: new Set(),
   offset: 0,
   limit: 50,
   documentQuery: "",
@@ -116,12 +120,14 @@ async function request(path, options = {}) {
   const response = await fetch(url, { ...options, headers, signal: options.signal || AbortSignal.timeout(90000) });
   if (response.ok) return response;
   let message = `请求失败（${response.status}），请稍后重试。`;
+  let code;
   try {
     const data = await response.json();
     const detail = data.detail;
     if (typeof detail === "string") message = detail;
     else if (Array.isArray(detail)) message = detail.map((item) => item.msg).join("，");
     else if (detail?.message) message = detail.message;
+    if (typeof detail?.code === "string") code = detail.code;
   } catch { /* Keep the HTTP status when the server returns a non-JSON error. */ }
   if (response.status === 401 && !url.pathname.startsWith("/v1/auth/")) {
     if (state.health?.accounts_enabled) reloadAccountWorkspace();
@@ -132,6 +138,7 @@ async function request(path, options = {}) {
   }
   const error = new Error(message);
   error.status = response.status;
+  error.code = code;
   throw error;
 }
 
@@ -198,7 +205,7 @@ async function refreshHealth() {
     $("guide-model-state").textContent = `当前嵌入模型为 ${model}。候选重排${health.rerank_enabled ? "已启用" : "待配置"}，回答生成${health.generation_enabled ? "已启用" : "待配置"}，图片理解${health.vision_enabled ? "已启用" : "待配置"}。`;
     $("guide-account-history").hidden = !health.accounts_enabled;
     $("guide-local-history").hidden = Boolean(health.accounts_enabled);
-    $("upload-limit").textContent = `DOCX · PDF · XLSX · PPTX，每份最多 ${health.limits?.upload_mb || 20} MB`;
+    $("upload-limit").textContent = `DOCX · PDF · XLSX · PPTX，每份最多 ${health.limits?.upload_mb || 20} MiB`;
     $("header-access").hidden = health.accounts_enabled || !health.auth_required;
     updateRetrievalSettings();
     return health;
@@ -300,15 +307,26 @@ function renderDocuments(data) {
     status.append(node("span", "status-pill " + (document.status === "accepted" ? "queued" : document.status), statusNames[document.status] || document.status));
     if (document.active_run_id && !document.is_active) status.append(node("span", "row-detail", `已发布版本 ${document.active_version} 可检索`));
     else if (document.status === "processing") status.append(node("span", "row-detail", stageNames[document.stage] || "正在处理"));
+    const vision = document.active_image_vision || document.counts.image_vision;
+    if (vision?.abnormal > 0) {
+      const warning = node("div", "document-image-warning");
+      warning.append(node("span", "status-pill image-warning", `图片异常 ${vision.abnormal}/${vision.total}`));
+      status.append(warning);
+    }
     const counts = document.counts.elements === undefined ? "—" : `${document.counts.elements} 个元素 · ${document.counts.chunks} 个分块`;
     const controls = node("td");
     const label = document.status === "failed" && !document.active_run_id ? "查看原因" : "查看解析 →";
     const actions = node("div", "document-actions");
     const remove = action("删除", () => openDocumentDeletion(document), "text-button danger-text");
-    remove.disabled = ["accepted", "processing"].includes(document.status);
+    const waitingForIngestion = ["accepted", "processing"].includes(document.status);
+    remove.disabled = waitingForIngestion;
     remove.title = remove.disabled ? "请等待文档处理完成后删除" : "删除文档及全部历史版本";
     remove.setAttribute("aria-label", `删除文档：${document.filename}`);
-    actions.append(action(label, () => inspectDocument(document)), remove);
+    actions.append(action(label, () => inspectDocument(document)));
+    if (vision?.abnormal > vision?.unsupported_image && document.active_run_id) {
+      actions.append(imageRetryAction("重试异常图片", document.document_id, [], waitingForIngestion));
+    }
+    actions.append(remove);
     controls.append(actions);
     row.append(file, status, node("td", "counts-cell", counts), node("td", "time-cell", formatDate(document.updated_at)), controls);
     $("document-rows").append(row);
@@ -394,10 +412,6 @@ async function loadKnowledgeBases() {
 async function switchKnowledgeBase(value, load = true) {
   if (!state.knowledgeBases.some((item) => item.id === value)) throw new Error("请从列表选择已有知识库。");
   if (value === state.knowledgeBase) return;
-  if (state.busy) {
-    $("knowledge-base").value = state.knowledgeBase;
-    throw new Error("文档正在处理，请等待完成后再切换知识库。");
-  }
   stopSearch();
   state.conversationVersion += 1;
   if (state.user) state.conversations = [];
@@ -406,9 +420,9 @@ async function switchKnowledgeBase(value, load = true) {
   state.activeConversation = null;
   state.selectedTurn = null;
   state.selectedHit = null;
-  state.lastUpload = null;
-  $("upload-progress").hidden = true;
   $("update-document-id").value = "";
+  renderUploadSelection();
+  renderUploadProgress();
   if ($("inspector").open) $("inspector").close();
   $("document-rows").replaceChildren();
   $("context-documents").textContent = "—";
@@ -507,6 +521,7 @@ async function deleteKnowledgeBase(event) {
   $("delete-knowledge-dialog").close();
   state.deletingKnowledge = null;
   state.conversations = state.conversations.filter((item) => item.knowledgeBase !== target.id);
+  state.uploads = state.uploads.filter((item) => item.knowledgeBase !== target.id);
   saveSearchHistory();
   state.knowledgeBases = state.knowledgeBases.filter((item) => item.id !== target.id);
   try {
@@ -551,13 +566,12 @@ function invalidateDocumentResults(documentId, knowledgeBase) {
     if ($("inspector").open) $("inspector").close();
     state.inspectorContext = null;
   }
-  if (state.lastUpload?.document_id === documentId) {
-    clearTimeout(state.uploadTimer);
-    state.lastUpload = null;
-    setBusy(false);
-    $("upload-progress").hidden = true;
+  state.uploads = state.uploads.filter((item) => item.task?.document_id !== documentId);
+  renderUploadProgress();
+  if ($("update-document-id").value.trim() === documentId) {
+    $("update-document-id").value = "";
+    renderUploadSelection();
   }
-  if ($("update-document-id").value.trim() === documentId) $("update-document-id").value = "";
   saveSearchHistory();
   renderConversation();
   renderHistory();
@@ -655,90 +669,212 @@ async function refresh() {
   }
 }
 
-function chooseFile(file) {
-  if (state.busy) return toast("当前文件正在处理，请等待完成。");
-  const limit = state.health?.limits?.upload_mb || 20;
-  if (!file || !/\.(docx|pdf|xlsx|pptx)$/i.test(file.name) || file.size > limit * 1024 * 1024) {
-    state.file = null;
-    $("document-file").value = "";
-    $("file-label").textContent = "拖拽文件到此处，或选择文件";
-    $("dropzone").classList.remove("has-file");
-    $("upload-button").disabled = true;
-    return toast(`请选择 ${limit} MB 以内的 DOCX、PDF、XLSX 或 PPTX。`);
-  }
-  state.file = file;
-  $("file-label").textContent = file.name;
-  $("dropzone").classList.add("has-file");
-  $("upload-button").disabled = false;
+function uploadNote(id, message) {
+  const note = $(id);
+  note.textContent = message;
+  note.hidden = !message;
 }
 
-function setBusy(busy) {
-  state.busy = busy;
-  $("document-file").disabled = busy;
-  $("upload-button").disabled = busy || !state.file;
-  $("upload-button").textContent = busy ? "正在处理…" : "上传并入库 ↗";
-}
-
-function renderUpload(status) {
-  $("upload-progress").hidden = false;
-  $("upload-progress").classList.toggle("failed", status.status === "failed");
-  $("upload-status-title").textContent = statusNames[status.status] || "正在上传";
-  $("upload-status-detail").textContent = status.knowledge_base_id ? `${status.knowledge_base_id} · 版本 ${status.document_version}` : "";
-  let current = 0;
-  if (["parsing", "vision"].includes(status.stage)) current = 1;
-  if (["chunking", "embedding", "publishing"].includes(status.stage)) current = 2;
-  if (status.status === "indexed") current = 3;
-  [...$("stage-list").children].forEach((step, index) => {
-    step.classList.toggle("done", status.status === "indexed" || index < current);
-    step.classList.toggle("current", status.status !== "indexed" && status.status !== "failed" && index === current);
+function renderUploadSelection() {
+  const list = $("upload-selection");
+  const count = state.selectedFiles.length;
+  const updateId = $("update-document-id").value.trim();
+  const invalidUpdate = Boolean(updateId && count > 1);
+  list.replaceChildren();
+  state.selectedFiles.forEach((file, index) => {
+    const row = node("li", "upload-file-row");
+    const remove = action("移除", () => {
+      state.selectedFiles.splice(index, 1);
+      renderUploadSelection();
+      (list.querySelectorAll("button")[Math.min(index, list.children.length - 1)] || $("dropzone")).focus();
+    });
+    remove.setAttribute("aria-label", `移除 ${file.name}`);
+    row.append(node("span", "upload-file-info upload-file-name", file.name), remove);
+    list.append(row);
   });
-  $("upload-status-message").textContent = status.status === "failed" ? status.error || "处理失败，请检查文件后重新提交。" :
-    status.status === "indexed" ? `解析完成，共 ${status.counts.elements} 个元素、${status.counts.chunks} 个检索分块。` :
-    `正在${stageNames[status.stage] || "接收文件"}，状态会自动更新。`;
-  $("view-upload").hidden = !status.task_id || !["indexed", "failed"].includes(status.status);
+  list.hidden = !count;
+  $("dropzone").classList.toggle("has-file", Boolean(count));
+  $("dropzone").setAttribute("aria-disabled", String(state.uploading));
+  $("document-file").disabled = state.uploading;
+  $("update-document-id").disabled = state.uploading;
+  $("upload-button").disabled = state.uploading || !count || invalidUpdate;
+  $("upload-button").textContent = state.uploading ? "正在上传…" : count > 1 ? `上传 ${count} 份文件` : "上传并入库";
+  uploadNote("upload-update-message", invalidUpdate ? "更新已有文档时请选择一份文件。批量新增时请清空原文档 ID。" : "");
 }
 
-async function pollUpload() {
-  const task = state.lastUpload;
-  if (!task) return;
-  try {
-    const status = await jsonRequest(task.status_url);
-    state.lastUpload = status;
-    renderUpload(status);
-    if (["indexed", "failed"].includes(status.status)) {
-      setBusy(false);
-      await loadDocuments();
-      return;
+function chooseFiles(incoming) {
+  const files = Array.from(incoming);
+  $("document-file").value = "";
+  if (state.uploading || !files.length) return;
+  const limit = state.health?.limits?.upload_mb || 20;
+  const rejected = [];
+  for (const file of files) {
+    if (!/\.(docx|pdf|xlsx|pptx)$/i.test(file.name)) rejected.push(`${file.name} · 格式不支持`);
+    else if (!file.size) rejected.push(`${file.name} · 文件为空`);
+    else if (file.size > limit * 1024 * 1024) rejected.push(`${file.name} · 超过每份 ${limit} MiB 的限制`);
+    else state.selectedFiles.push(file);
+  }
+  uploadNote("upload-selection-message", rejected.join("\n"));
+  renderUploadSelection();
+}
+
+const transferNames = { waiting: "待上传", uploading: "上传中", upload_failed: "上传失败", missing: "任务已不存在" };
+const transferStyles = { waiting: "queued", accepted: "queued", uploading: "processing", upload_failed: "failed", missing: "failed" };
+
+function renderUploadProgress() {
+  const entries = state.uploads.filter((entry) => entry.knowledgeBase === state.knowledgeBase);
+  const list = $("upload-results");
+  const scrollTop = list.scrollTop;
+  const rows = document.createDocumentFragment();
+  let indexed = 0;
+  let failed = 0;
+  for (const entry of entries) {
+    const task = entry.task;
+    const status = task?.status || entry.transfer;
+    const style = transferStyles[status] || status;
+    if (status === "indexed") indexed += 1;
+    if (style === "failed") failed += 1;
+    const row = node("li", "upload-file-row");
+    const info = node("div", "upload-file-info");
+    info.append(node("div", "upload-file-name", entry.filename));
+    const details = [];
+    if (entry.deduplicated) details.push("复用已有任务");
+    if (status === "processing" && stageNames[task.stage]) details.push(stageNames[task.stage]);
+    if (status === "indexed" && task.counts) details.push(`版本 ${task.document_version} · ${task.counts.chunks} 个检索分块`);
+    if (details.length) info.append(node("p", "upload-file-detail", details.join(" · ")));
+    if (entry.error || task?.error) info.append(node("p", "upload-file-error", entry.error || task.error));
+    const controls = node("div", "upload-file-actions");
+    controls.append(node("span", "status-pill " + style, transferNames[status] || statusNames[status] || status));
+    if (status === "upload_failed" && entry.file) {
+      const retry = action("重试上传", () => sendUploads([entry]));
+      retry.disabled = state.uploading;
+      controls.append(retry);
+    } else if (status === "indexed" || status === "failed") {
+      controls.append(action(status === "indexed" ? "查看解析" : "查看原因", () => inspectDocument({ ...task, filename: entry.filename })));
     }
-    state.uploadTimer = setTimeout(pollUpload, 1500);
-  } catch (error) {
-    $("upload-status-message").textContent = error.message + " 正在等待恢复连接。";
-    state.uploadTimer = setTimeout(pollUpload, 4000);
+    row.append(info, controls);
+    rows.append(row);
+  }
+  list.replaceChildren(rows);
+  $("upload-progress").hidden = !entries.length;
+  list.scrollTop = scrollTop;
+  const pending = entries.length - indexed - failed;
+  const summary = [`${entries.length} 份文件`];
+  if (pending) summary.push(`${pending} 份进行中`);
+  if (indexed) summary.push(`${indexed} 份可检索`);
+  if (failed) summary.push(`${failed} 份失败`);
+  $("upload-summary").textContent = entries.length ? summary.join(" · ") : "";
+}
+
+async function runUploadRequests(entries, concurrency, send) {
+  let next = 0;
+  const pending = Array.from({ length: Math.min(concurrency, entries.length) }, async () => {
+    while (next < entries.length) await send(entries[next++]);
+  });
+  await Promise.all(pending);
+}
+
+function setUploadTask(entry, task) {
+  const { document_id, task_id, status_url, status, stage, document_version, counts, error } = task;
+  entry.task = { document_id, task_id, status_url, status, stage, document_version, counts, error };
+  entry.error = "";
+  if (task.deduplicated) entry.deduplicated = true;
+}
+
+function uploadNeedsPolling(entry) {
+  return entry.task?.status === "accepted" || entry.task?.status === "processing";
+}
+
+function scheduleUploadPoll(delay = 1500) {
+  if (state.uploadTimer || state.uploadPolling || !state.uploads.some(uploadNeedsPolling)) return;
+  state.uploadTimer = setTimeout(pollUploads, delay);
+}
+
+async function pollUploads() {
+  state.uploadTimer = null;
+  state.uploadPolling = true;
+  let changed = false;
+  let refreshLibrary = false;
+  let retrying = false;
+  try {
+    await runUploadRequests(state.uploads.filter(uploadNeedsPolling), UPLOAD_POLL_CONCURRENCY, async (entry) => {
+      const previous = entry.task;
+      try {
+        const next = await jsonRequest(previous.status_url, { signal: AbortSignal.timeout(12000) });
+        changed = changed || Boolean(entry.error) || previous.status !== next.status || previous.stage !== next.stage;
+        setUploadTask(entry, next);
+        if (!uploadNeedsPolling(entry) && entry.knowledgeBase === state.knowledgeBase) refreshLibrary = true;
+      } catch (error) {
+        if (error.status === 404) {
+          entry.task = null;
+          entry.transfer = "missing";
+          entry.error = error.message;
+          changed = true;
+          if (entry.knowledgeBase === state.knowledgeBase) refreshLibrary = true;
+        } else {
+          const message = "暂时无法读取处理状态，正在重试。";
+          changed = changed || entry.error !== message;
+          entry.error = message;
+          retrying = true;
+        }
+      }
+    });
+  } finally {
+    state.uploadPolling = false;
+    if (changed) renderUploadProgress();
+    if (refreshLibrary) loadDocuments();
+    scheduleUploadPoll(retrying ? 4000 : 1500);
   }
 }
 
-async function upload(event) {
-  event.preventDefault();
-  if (!state.file || state.busy) return;
-  clearTimeout(state.uploadTimer);
-  state.lastUpload = null;
-  setBusy(true);
-  showError("");
-  renderUpload({ status: "uploading", stage: "registered" });
+async function sendUploads(entries) {
+  if (state.uploading) return;
+  state.uploading = true;
+  renderUploadSelection();
   try {
-    const form = new FormData();
-    form.append("file", state.file);
-    form.append("knowledge_base_id", state.knowledgeBase);
-    if ($("update-document-id").value.trim()) form.append("document_id", $("update-document-id").value.trim());
-    state.lastUpload = await jsonRequest("/v1/documents", { method: "POST", body: form });
-    renderUpload(state.lastUpload);
+    await runUploadRequests(entries, UPLOAD_CONCURRENCY, async (entry) => {
+      entry.transfer = "uploading";
+      entry.error = "";
+      renderUploadProgress();
+      try {
+        const form = new FormData();
+        form.append("file", entry.file);
+        form.append("knowledge_base_id", entry.knowledgeBase);
+        if (entry.documentId) form.append("document_id", entry.documentId);
+        const task = await jsonRequest("/v1/documents", {
+          method: "POST", body: form, signal: AbortSignal.timeout(10 * 60 * 1000),
+        });
+        setUploadTask(entry, task);
+        entry.file = null;
+        scheduleUploadPoll();
+      } catch (error) {
+        entry.transfer = "upload_failed";
+        entry.error = error.name === "TimeoutError" ? "上传超时，请重试此文件。" : error.message;
+        if (error.status >= 400 && error.status < 500 && ![401, 408, 429].includes(error.status)) entry.file = null;
+      }
+      renderUploadProgress();
+    });
+  } finally {
+    state.uploading = false;
+    renderUploadSelection();
+    renderUploadProgress();
     loadDocuments();
-    await pollUpload();
-  } catch (error) {
-    setBusy(false);
-    renderUpload({ status: "failed", stage: "registered", error: error.message });
-    showError(error.message);
   }
+}
+
+function upload(event) {
+  event.preventDefault();
+  if (state.uploading || !state.selectedFiles.length) return;
+  const documentId = $("update-document-id").value.trim();
+  if (documentId && state.selectedFiles.length > 1) return renderUploadSelection();
+  const entries = state.selectedFiles.map((file) => ({
+    file, filename: file.name, knowledgeBase: state.knowledgeBase, documentId, transfer: "waiting", task: null, error: "",
+  }));
+  state.uploads = entries.concat(state.uploads);
+  state.selectedFiles = [];
+  uploadNote("upload-selection-message", "");
+  showError("");
+  sendUploads(entries);
 }
 
 function locationLabel(location) {
@@ -1400,9 +1536,11 @@ function originalImageGallery(turn) {
   const images = originalImages(turn);
   if (!images.length) return null;
   const gallery = node("section", "original-image-gallery");
-  gallery.setAttribute("aria-label", "检索命中的文档原图");
+  const imagesNeedVerification = turn.mode === "answer" && turn.result?.generation?.status === "failed";
+  const label = imagesNeedVerification ? "候选原图（待核验）" : "文档原图";
+  gallery.setAttribute("aria-label", label);
   const heading = node("div", "original-images-heading");
-  heading.append(node("h3", "", `文档原图 · ${images.length} 张`), node("span", "", "点击图片查看原图"));
+  heading.append(node("h3", "", `${label} · ${images.length} 张`), node("span", "", "点击图片查看原图"));
   const grid = node("div", "original-images-grid");
   for (const image of images.slice(0, 3)) grid.append(originalImageCard(image, turn));
   gallery.append(heading, grid);
@@ -1438,7 +1576,7 @@ function renderConversation() {
     assistant.append(heading);
     if (turn.status === "pending") {
       const pending = node("div", "pending-message");
-      pending.append(node("span", "pending-dot"), node("span", "", turn.mode === "answer" ? "正在检索资料并生成回答…" : "正在检索相关资料…"));
+      pending.append(node("span", "pending-dot"), node("span", "", turn.mode === "answer" ? "正在检索资料、生成并核验回答…" : "正在检索相关资料…"));
       assistant.append(pending);
     } else if (turn.error) {
       assistant.append(node("p", "turn-error", turn.error));
@@ -1446,7 +1584,9 @@ function renderConversation() {
       assistant.append(action("重新填写问题", () => { $("search-query").value = turn.query; resizeComposer(); $("search-query").focus(); }, "text-button retry-question"));
     } else if (turn.result) {
       const result = turn.result;
-      for (const warning of result.warnings || []) assistant.append(node("p", "turn-warning", warning));
+      for (const warning of result.warnings || []) {
+        if (warning !== "已根据引用资料修正回答。") assistant.append(node("p", "turn-warning", warning));
+      }
       if (result.rerank?.status === "failed") assistant.append(action("重试重排", () => search({ preventDefault() {} }, turn), "text-button retry-search"));
       if (result.generation?.status === "failed") {
         const notice = node("div", "turn-warning");
@@ -1504,6 +1644,37 @@ function renderConversation() {
   }
 }
 
+function renderSearchImageDiagnostics(turn) {
+  const diagnostics = turn?.result?.image_diagnostics;
+  const panel = $("context-image-diagnostics");
+  const body = $("context-image-diagnostic-body");
+  body.replaceChildren();
+  if (panel.dataset.turn !== turn?.id) panel.open = false;
+  panel.dataset.turn = turn?.id || "";
+  if (diagnostics?.triggered === true && typeof diagnostics.primary_code === "string") {
+    body.append(node("code", "", diagnostics.primary_code));
+    const documents = diagnostics.matched_documents?.documents_with_abnormal_images;
+    if (Array.isArray(documents) && documents.length) {
+      const list = node("ul");
+      for (const item of documents) {
+        if (typeof item?.filename === "string" && Number.isInteger(item.abnormal_total)) {
+          list.append(node("li", "", `${item.filename} · ${item.abnormal_total} 张图片异常`));
+        }
+      }
+      if (list.children.length) body.append(list);
+    }
+    if (diagnostics.primary_code === "IMAGES_FILTERED_BY_RERANK" && turn.type !== "image") {
+      const retry = action("仅筛图片重试", () => search({ preventDefault() {} }, { ...turn, type: "image" }));
+      retry.disabled = Boolean(state.pendingTurn);
+      body.append(retry);
+    }
+  } else if (Array.isArray(diagnostics?.skipped)) {
+    const messages = new Set(diagnostics.skipped.map((item) => item?.error_message).filter((message) => typeof message === "string" && message));
+    if (messages.size) body.append(node("p", "", [...messages].join(" ")));
+  }
+  panel.hidden = !body.children.length;
+}
+
 function renderContext() {
   const turn = selectedTurn();
   const hits = turn?.result?.results || [];
@@ -1516,6 +1687,10 @@ function renderContext() {
   if (rerank?.applied) $("context-result-meta").textContent += ` · 重排 ${rerank.input_candidates} 个候选 / ${(rerank.elapsed_ms / 1000).toFixed(2)}s`;
   else if (rerank?.status === "failed") $("context-result-meta").textContent += " · 重排失败，保留召回排序";
   else if (rerank?.status === "disabled") $("context-result-meta").textContent += " · 重排已关闭";
+  const verificationLabels = { supported: "原文核验完成", revised: "已按原文修正", insufficient: "原文证据不足", failed: "原文核验失败" };
+  const verificationLabel = verificationLabels[turn?.result?.verification?.status];
+  if (verificationLabel) $("context-result-meta").textContent += ` · ${verificationLabel}`;
+  renderSearchImageDiagnostics(turn);
   $("context-sources").replaceChildren();
   hits.forEach((hit, index) => {
     const button = action("", () => selectSource(turn, index), "context-source" + (index === state.selectedHit ? " selected" : ""));
@@ -1680,7 +1855,123 @@ function clearInspector(unloadFrame = true) {
     state.inspectorUrl = null;
   }
   $("preview-frame").hidden = true;
+  $("inspector-images").hidden = true;
   $("inspector-code").hidden = true;
+}
+
+function imageRetryAction(label, documentId, assetIds = [], blocked = false) {
+  const button = action(label, () => retryDocumentImages(documentId, assetIds, button));
+  button.dataset.imageRetryDocument = documentId;
+  button.dataset.imageRetryBlocked = String(blocked);
+  button.disabled = blocked || state.imageRetries.has(documentId);
+  return button;
+}
+
+function setImageRetryBusy(documentId, busy) {
+  if (busy) state.imageRetries.add(documentId);
+  else state.imageRetries.delete(documentId);
+  for (const button of document.querySelectorAll("button[data-image-retry-document]")) {
+    if (button.dataset.imageRetryDocument === documentId) button.disabled = busy || button.dataset.imageRetryBlocked === "true";
+  }
+}
+
+function imageRetryInspectorTab(documentId) {
+  const context = state.inspectorContext;
+  if (!$("inspector").open || !context?.is_active || context.document_id !== documentId) return null;
+  return $("inspector-tabs").querySelector('[aria-selected="true"]')?.dataset.tab;
+}
+
+function showImageRetryNotice(documentId, message, failed = false) {
+  if (!imageRetryInspectorTab(documentId)) return false;
+  const notice = $("inspector-image-retry-note");
+  notice.textContent = message;
+  notice.classList.toggle("error", failed);
+  notice.hidden = false;
+  return true;
+}
+
+async function retryDocumentImages(documentId, assetIds = null, button = null) {
+  if (state.imageRetries.has(documentId)) return;
+  const path = `/v1/documents/${encodeURIComponent(documentId)}/images/retry`;
+  const label = button?.textContent;
+  setImageRetryBusy(documentId, true);
+  if (button) button.textContent = "正在重试…";
+  showImageRetryNotice(documentId, "图片处理中，完成后会自动刷新。");
+  let result;
+  try {
+    if (assetIds !== null) {
+      try {
+        result = await jsonRequest(path, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ asset_ids: assetIds }), signal: new AbortController().signal,
+        });
+      } catch (error) {
+        if (error.code !== "IMAGE_RETRY_IN_PROGRESS") throw error;
+      }
+    }
+    if (!result) {
+      while ((await jsonRequest(path, { signal: AbortSignal.timeout(10000) })).in_progress) {
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+      }
+    }
+  } catch (error) {
+    if (!showImageRetryNotice(documentId, error.message, true)) toast(error.message);
+    return;
+  } finally {
+    setImageRetryBusy(documentId, false);
+    if (button) button.textContent = label;
+  }
+  let message = "本次图片处理已结束。";
+  if (result) {
+    message = result.retried ? `重试 ${result.retried} 张，成功 ${result.succeeded} 张，仍异常 ${result.still_failed} 张。` : "当前批次没有可重试的图片。";
+  }
+  if (!showImageRetryNotice(documentId, message)) toast(message);
+  loadDocuments(false);
+  const tab = imageRetryInspectorTab(documentId);
+  if (tab) {
+    state.inspectorPreview = null;
+    if (["images", "preview", "json", "markdown"].includes(tab)) await showInspectorTab(tab, { keepImageList: true });
+  }
+}
+
+function renderImageDiagnostics(data) {
+  const section = $("inspector-images");
+  const heading = node("div", "image-diagnostics-heading");
+  const summary = data.image_vision;
+  heading.append(node("strong", "", summary.total ? `${summary.total} 张图片` : "本批次没有图片元素"));
+  if (summary.abnormal) heading.append(node("span", "status-pill image-warning", `图片异常 ${summary.abnormal}/${summary.total}`));
+  if (data.is_active && data.items.some((item) => item.retryable)) {
+    heading.append(imageRetryAction("重试全部可重试图片", data.document_id));
+  }
+  const labels = { completed: "处理完成", failed: "识别失败", low_quality: "模型空输出", limit_reached: "超出识别上限",
+    unsupported_image: "无法展示", not_configured: "视觉模型未配置" };
+  const facts = { blank_or_solid: "纯色或空白图", blurry_or_unreadable: "原图模糊" };
+  const list = node("ul", "image-diagnostics-list");
+  data.items.forEach((item, index) => {
+    const row = node("li");
+    const badges = node("div", "image-diagnostics-row");
+    const locations = item.locations.map(locationLabel).join(" · ");
+    badges.append(node("strong", "", locations ? `图片 ${index + 1} · ${locations}` : `图片 ${index + 1}`));
+    const style = item.status !== "completed" ? " image-warning" : facts[item.source_fact] ? "" : " indexed";
+    badges.append(node("span", "status-pill" + style, labels[item.status] || item.status));
+    if (facts[item.source_fact]) badges.append(node("span", "status-pill", facts[item.source_fact]));
+    if (item.retryable && data.is_active) badges.append(imageRetryAction("重试此图", data.document_id, [item.asset_id]));
+    row.append(badges);
+    if (item.error_code) row.append(node("p", "image-diagnostic-error", `${item.error_code} · ${item.error_message}`));
+    if (item.vlm_caption) {
+      const caption = node("p", "image-caption-text", item.vlm_caption);
+      const characters = Array.from(item.vlm_caption);
+      if (characters.length > 240) {
+        const preview = node("p", "image-caption-preview", characters.slice(0, 240).join("") + "…");
+        const details = node("details", "image-caption-details");
+        details.append(node("summary", "", "完整描述"), caption);
+        row.append(preview, details);
+      } else row.append(caption);
+    }
+    list.append(row);
+  });
+  section.replaceChildren(heading, list);
+  section.hidden = false;
 }
 
 function imageDataURL(blob) {
@@ -1782,14 +2073,18 @@ async function renderInspectorPage(preview, signal) {
   if (previousUrl) URL.revokeObjectURL(previousUrl);
 }
 
-async function showInspectorTab(tab) {
+async function showInspectorTab(tab, { keepImageList = false } = {}) {
   const version = ++state.inspectorVersion;
   const context = state.inspectorContext;
-  clearInspector(tab !== "preview");
+  const imageSection = $("inspector-images");
+  const preserveImages = keepImageList && tab === "images" && !imageSection.hidden;
+  const scrollTop = preserveImages ? imageSection.scrollTop : 0;
+  if (preserveImages) state.inspectorController?.abort();
+  else clearInspector(tab !== "preview");
   state.inspectorController = new AbortController();
   const signal = AbortSignal.any([state.inspectorController.signal, AbortSignal.timeout(90000)]);
   if (tab !== "preview" || !state.inspectorPreview) $("preview-toolbar").hidden = true;
-  $("inspector-message").hidden = false;
+  $("inspector-message").hidden = preserveImages;
   $("inspector-message").textContent = "正在读取…";
   $("inspector-tabs").querySelectorAll("button").forEach((button) => {
     const selected = button.dataset.tab === tab;
@@ -1806,6 +2101,14 @@ async function showInspectorTab(tab) {
           new Option(page.dataset.label || "正文", String(index))));
       }
       await renderInspectorPage(state.inspectorPreview, signal);
+    } else if (tab === "images") {
+      const parameters = new URLSearchParams({ task_id: context.task_id, full_caption: "true" });
+      const images = await jsonRequest(`/v1/documents/${encodeURIComponent(context.document_id)}/images?${parameters}`, { signal });
+      if (version === state.inspectorVersion) {
+        renderImageDiagnostics(images);
+        imageSection.scrollTop = scrollTop;
+        if (images.retry_in_progress) void retryDocumentImages(images.document_id);
+      }
     } else {
       let text;
       if (tab === "status") text = JSON.stringify(context, null, 2);
@@ -1823,13 +2126,17 @@ async function showInspectorTab(tab) {
     }
     if (version === state.inspectorVersion) $("inspector-message").hidden = true;
   } catch (error) {
-    if (version === state.inspectorVersion) $("inspector-message").textContent = error.message;
+    if (version === state.inspectorVersion) {
+      if (preserveImages) showImageRetryNotice(context.document_id, error.message, true);
+      else $("inspector-message").textContent = error.message;
+    }
   }
 }
 
 function openInspector(context, tabs) {
   state.inspectorContext = context;
   state.inspectorPreview = null;
+  $("inspector-image-retry-note").hidden = true;
   $("inspector-title").textContent = context.filename || "文档解析结果";
   $("inspector-title").title = context.filename || "";
   const format = (context.filename || "").split(".").pop().toLowerCase();
@@ -1854,6 +2161,7 @@ function openInspector(context, tabs) {
   }
   if (!$("inspector").open) $("inspector").showModal();
   showInspectorTab(tabs[0][0]);
+  if (state.imageRetries.has(context.document_id)) showImageRetryNotice(context.document_id, "图片处理中，完成后会自动刷新。");
 }
 
 async function inspectDocument(document) {
@@ -1861,8 +2169,8 @@ async function inspectDocument(document) {
     const taskId = document.active_task_id || document.task_id;
     const parameters = new URLSearchParams({ task_id: taskId });
     const status = await jsonRequest(`/v1/documents/${document.document_id}?${parameters}`);
-    const context = { ...status, filename: document.filename || state.file?.name };
-    const tabs = status.outputs ? [["preview", "原文预览"], ["directory", "结构目录"], ["json", "元素 JSON"], ["markdown", "Markdown"]] : [["status", "处理状态"]];
+    const context = { ...status, filename: document.filename };
+    const tabs = status.outputs ? [["preview", "原文预览"], ["directory", "结构目录"], ["images", "图片明细"], ["json", "元素 JSON"], ["markdown", "Markdown"]] : [["status", "处理状态"]];
     openInspector(context, tabs);
   } catch (error) {
     toast(error.message);
@@ -1911,7 +2219,8 @@ $("clear-document-search").addEventListener("click", () => {
 });
 $("previous-page").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); loadDocuments(); });
 $("next-page").addEventListener("click", () => { state.offset += state.limit; loadDocuments(); });
-$("document-file").addEventListener("change", (event) => chooseFile(event.target.files[0]));
+$("document-file").addEventListener("change", (event) => chooseFiles(event.target.files));
+$("update-document-id").addEventListener("input", renderUploadSelection);
 $("dropzone").addEventListener("keydown", (event) => {
   if (event.key === "Enter" || event.key === " ") { event.preventDefault(); $("document-file").click(); }
 });
@@ -1923,9 +2232,8 @@ for (const name of ["dragleave", "drop"]) $("dropzone").addEventListener(name, (
   event.preventDefault();
   $("dropzone").classList.remove("dragging");
 });
-$("dropzone").addEventListener("drop", (event) => chooseFile(event.dataTransfer.files[0]));
+$("dropzone").addEventListener("drop", (event) => chooseFiles(event.dataTransfer.files));
 $("upload-form").addEventListener("submit", upload);
-$("view-upload").addEventListener("click", () => { if (state.lastUpload) inspectDocument(state.lastUpload); });
 $("search-form").addEventListener("submit", search);
 $("new-search").addEventListener("click", newSearch);
 $("new-search-top").addEventListener("click", newSearch);

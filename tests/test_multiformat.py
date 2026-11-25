@@ -25,6 +25,7 @@ from rag_service.embeddings import Embedder
 from rag_service.pdf_parser import needs_page_ocr
 from rag_service.office_preview import WORD_PREVIEW_VERSION, OfficeRenderError, _add_word_boxes
 from scripts.create_samples import excel_bytes, image_bytes, pdf_bytes, ppt_bytes
+from test_service import verification_reply
 
 
 class MultiFormatTests(unittest.TestCase):
@@ -370,7 +371,7 @@ class MultiFormatTests(unittest.TestCase):
             200, request=httpx.Request("POST", "https://example.com/chat/completions"),
             json={"choices": [{"message": {"content": "第一部分是长征精神历史背景。[1]"}}]},
         )
-        with patch("rag_service.service.httpx.post", return_value=reply) as generate:
+        with patch("rag_service.service.httpx.post", side_effect=[reply, verification_reply()]) as generate:
             response = self.client.post("/v1/search", json={
                 "query": "第一部分的内容是什么", "retrieval_method": "bm25", "mode": "answer", "top_k": 1,
             })
@@ -378,7 +379,7 @@ class MultiFormatTests(unittest.TestCase):
         result = response.json()
         self.assertEqual(result["total"], 1)
         self.assertTrue(result["results"][0]["search_text"].endswith("\n第一部分"))
-        prompt = generate.call_args.kwargs["json"]["messages"][1]["content"][0]["text"]
+        prompt = generate.call_args_list[0].kwargs["json"]["messages"][1]["content"][0]["text"]
         source = json.loads(prompt)["sources"][0]
         self.assertEqual(source["slide_context"], {"slide": 1, "paragraphs": ["第一部分", "长征精神历史背景"]})
         self.assertIn(topic_id, {span["element_id"] for span in result["citations"][0]["source_spans"]})
@@ -440,7 +441,7 @@ class MultiFormatTests(unittest.TestCase):
         image = elements[0]
         self.assertEqual(image["payload"]["ocr_text"], "压力 8 bar\n温度 20 至 25 摄氏度")
         self.assertEqual(image["provenance"]["description_status"], "completed")
-        self.assertEqual(image["provenance"]["vision_prompt_version"], "document-image-v2")
+        self.assertEqual(image["provenance"]["vision_prompt_version"], "document-image-v3")
         found = self.client.post("/v1/search", json={"query": "温度 20 至 25 摄氏度"}).json()
         self.assertGreater(found["total"], 0)
         self.assertIn("温度 20 至 25 摄氏度", found["results"][0]["search_text"])

@@ -14,7 +14,7 @@ from rag_service.api import create_app
 from rag_service.config import Settings
 from rag_service.model_gateway import ModelServiceError
 from rag_service.reranking import Reranker
-from test_service import word_bytes
+from test_service import verification_reply, word_bytes
 
 
 def reply(results=None, status=200, body=None):
@@ -179,6 +179,9 @@ class RerankServiceTests(unittest.TestCase):
             if url.endswith("/rerank"):
                 documents = kwargs["json"]["documents"]
                 return reply([{"index": index, "relevance_score": .99 if "工程图" in text else .01} for index, text in enumerate(documents)])
+            evidence = json.loads(kwargs["json"]["messages"][1]["content"][0]["text"])
+            if "draft" in evidence:
+                return verification_reply(matched_images=[1])
             return reply(body={"choices": [{"message": {"content": "可参考工程图 [1] 与说明 [2]。"}}]})
         with patch("rag_service.reranking.httpx.post", side_effect=respond):
             result = self.search(top_k=2, mode="answer")

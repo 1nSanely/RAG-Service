@@ -1,7 +1,7 @@
 import hashlib
 import re
 from io import BytesIO
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from docx import Document
 from docx.oxml.ns import qn
@@ -83,8 +83,8 @@ def table_payload(table: Table) -> TablePayload:
     return payload_from_cells(cells)
 
 
-def parse_word(content: bytes, document_id: str, version: int, parse_run_id: str, title: str) -> ParsedDocument:
-    document = Document(BytesIO(content))
+def parse_word(content: bytes | Path, document_id: str, version: int, parse_run_id: str, title: str) -> ParsedDocument:
+    document = Document(BytesIO(content) if isinstance(content, bytes) else str(content))
     root = DirectoryNode(id=f"{parse_run_id}_root", parent_id=None, title=title, level=0, order=0, origin="generated")
     directory = [root]
     stack = [root]
@@ -169,6 +169,6 @@ def parse_word(content: bytes, document_id: str, version: int, parse_run_id: str
         directory=directory, elements=elements, assets=list(assets.values()),
         warnings=[
             "当前使用 DOCX 结构定位，page 和 bbox 为 null。",
-            "当前提取正文、正文表格与 DrawingML 内嵌图片，图片 OCR 和 VLM 描述待配置。",
+            "当前提取正文、正文表格与 DrawingML 内嵌图片。",
         ],
     )

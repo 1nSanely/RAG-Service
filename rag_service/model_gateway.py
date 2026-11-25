@@ -13,14 +13,21 @@ import httpx
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
-LABELS = {"embedding": "嵌入模型", "generation": "回答生成模型", "rerank": "重排模型"}
+LABELS = {"embedding": "嵌入模型", "generation": "回答生成模型", "verification": "回答核验模型", "rerank": "重排模型",
+          "vision": "视觉理解模型"}
+VISION_ERROR_CODES = {
+    "timeout": "VISION_TIMEOUT", "rate_limited": "VISION_RATE_LIMITED", "upstream_error": "VISION_UPSTREAM_ERROR",
+    "connection_error": "VISION_CONNECTION_ERROR", "invalid_response": "VISION_INVALID_RESPONSE",
+    "authentication_failed": "VISION_AUTH_FAILED", "quota_exhausted": "VISION_QUOTA_EXHAUSTED",
+    "model_not_found": "VISION_MODEL_NOT_FOUND",
+}
 
 
 class ModelServiceError(Exception):
     def __init__(self, stage: str, code: str, message: str, retryable: bool, upstream_status: int | None = None):
         super().__init__(message)
         self.stage = stage
-        self.code = code
+        self.code = VISION_ERROR_CODES.get(code, code) if stage == "vision" else code
         self.retryable = retryable
         self.upstream_status = upstream_status
 
@@ -67,12 +74,14 @@ def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
 
 
 def request_model(send: Callable[[httpx.Timeout], httpx.Response], *, stage: str, model: str,
-                  budget_seconds: float = 60, attempt_timeout: float = 30) -> httpx.Response:
+                  budget_seconds: float = 60, attempt_timeout: float = 30,
+                  min_retry_seconds: float = 0) -> httpx.Response:
     """At most three attempts, with one time budget including retry delays."""
     deadline = time.monotonic() + budget_seconds
     failure = ModelServiceError(stage, "timeout", LABELS[stage] + "请求超时，请稍后重试。", True)
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        remaining = deadline - time.monotonic()
+        started = time.monotonic()
+        remaining = deadline - started
         if remaining <= 0:
             break
         response = None
@@ -86,12 +95,14 @@ def request_model(send: Callable[[httpx.Timeout], httpx.Response], *, stage: str
             response = exc.response if isinstance(exc, httpx.HTTPStatusError) else response
             request_id = (response.headers.get("x-request-id") or response.headers.get("x-siliconcloud-trace-id", "")) if response is not None else ""
             request_id = re.sub(r"[^a-zA-Z0-9_-]", "", request_id)[:100]
-            logger.warning("Model request failed stage=%s model=%s attempt=%d status=%s error=%s request_id=%s",
-                           stage, model, attempt, failure.upstream_status, type(exc).__name__, request_id)
+            logger.warning("Model request failed stage=%s model=%s attempt=%d status=%s error=%s request_id=%s elapsed_ms=%d",
+                           stage, model, attempt, failure.upstream_status, type(exc).__name__, request_id,
+                           round((time.monotonic() - started) * 1000))
             delay = _retry_delay(response, attempt)
             if response is not None:
                 response.close()
-            if not failure.retryable or attempt == MAX_ATTEMPTS or delay >= deadline - time.monotonic():
+            if (not failure.retryable or attempt == MAX_ATTEMPTS or
+                    deadline - time.monotonic() - delay <= min_retry_seconds):
                 break
             time.sleep(delay)
     raise failure from None

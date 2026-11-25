@@ -1,27 +1,31 @@
 import json
+import re
 import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from .asset_storage import BLOCK_SIZE, AssetStorageUnavailable
 from .auth import AccountAuth, NO_STORE, Principal
 from .config import Settings
 from .conversations import ConversationConflict, ConversationCreate, ConversationNotFound, ConversationStore, ConversationTitle
-from .models import Element, KnowledgeBaseCreate, KnowledgeBaseUpdate, SearchRequest
+from .models import Element, ImageRetryRequest, KnowledgeBaseCreate, KnowledgeBaseUpdate, SearchRequest
 from .model_gateway import ModelServiceError
 from .parsers import FORMATS
 from .preview import PREVIEW_START, render_preview
 from .service import ConfigurationConflict, GenerationUnavailable, RAGService
-from .storage import DocumentConflict, KnowledgeBaseConflict, KnowledgeBaseNotFound
+from .storage import DocumentConflict, ImageRetryInProgress, KnowledgeBaseConflict, KnowledgeBaseNotFound
 from .retrieval import INDEX_VERSION, RRF_K
+from .vector_index import VectorIndexUnavailable
 
 
 def shared_resource(record: dict) -> dict:
@@ -79,6 +83,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def knowledge_base_conflict(request, exc):
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
+    @app.exception_handler(AssetStorageUnavailable)
+    async def asset_storage_unavailable(request, exc):
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers=NO_STORE)
+
     @app.exception_handler(ConversationNotFound)
     async def conversation_missing(request, exc):
         return JSONResponse(status_code=404, content={"detail": str(exc)}, headers=NO_STORE)
@@ -111,13 +119,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/health", tags=["运行状态"], summary="查看服务与模型状态", description="检查 worker_alive，并查看 generation_enabled、vision_enabled 和上传限制。此接口返回公开运行信息。")
     def health():
+        workers = service.worker_count()
         return {
             "status": "ok", "embedding": service.embedder.fingerprint,
+            "asset_storage": settings.asset_backend,
+            "vector_storage": settings.vector_backend,
             "supported_formats": [extension.lstrip(".") for extension in FORMATS],
             "source_location": "docx_block",
             "source_locations": ["docx_block", "page", "sheet_region", "slide"],
             "vision_model": settings.vision_model or None,
-            "worker_alive": service.thread.is_alive(),
+            "worker_alive": workers > 0, "worker_count": workers,
             "embedding_provider": settings.embedding_provider,
             "embedding_model": settings.embedding_model if settings.embedding_provider != "local" else "本地文本特征向量",
             "embedding_dimensions": (settings.embedding_dimensions if settings.embedding_provider == "local"
@@ -134,7 +145,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "accounts_enabled": settings.require_login,
             "service_key_enabled": bool(settings.api_key),
             "limits": {"upload_mb": settings.max_upload_mb, "pages": settings.max_document_pages,
-                       "spreadsheet_cells": settings.max_spreadsheet_cells},
+                       "spreadsheet_cells": settings.max_spreadsheet_cells,
+                       "office_unpacked_mb": settings.max_office_unpacked_mb},
         }
 
     @router.get("/knowledge-bases", tags=["知识库"], summary="查看全部知识库及统计")
@@ -170,7 +182,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
 
-    @router.get("/documents", tags=["文档"], summary="查看知识库文档列表", description="返回文档最新任务、已发布版本、统计数据与分页信息。知识库标识需与上传时一致。")
+    @router.get("/documents", tags=["文档"], summary="查看知识库文档列表", description="返回最新任务、已发布版本、统计与分页。counts.image_vision 为图片入库统计，active_image_vision 为当前可检索批次的图片统计。")
     def documents(
         knowledge_base_id: str = Query("default", min_length=1, max_length=100, description="知识库标识"),
         limit: int = Query(50, ge=1, le=100, description="每页文档数量"),
@@ -197,16 +209,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await file.close()
             raise HTTPException(415, "支持 DOCX、PDF、XLSX、PPTX，旧版 DOC、XLS、PPT 请先转换为对应的新格式")
         temp_dir = service.store.data_dir / "tmp"
-        temp_dir.mkdir(parents=True, exist_ok=True)
         path = None
         try:
+            max_bytes = settings.max_upload_bytes
+            if file.size is not None and file.size > max_bytes:
+                raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MiB")
+            temp_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=temp_dir, suffix=Path(filename).suffix.lower(), delete=False) as target:
                 path = Path(target.name)
                 total = 0
                 while block := await file.read(1024 * 1024):
                     total += len(block)
-                    if total > settings.max_upload_mb * 1024 * 1024:
-                        raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MB")
+                    if total > max_bytes:
+                        raise HTTPException(413, f"文件超过 {settings.max_upload_mb} MiB")
                     target.write(block)
             if total == 0:
                 raise HTTPException(422, "上传文件为空")
@@ -228,9 +243,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return run
 
     @router.get("/documents/{document_id}", tags=["文档"], summary="查询文档处理进度",
-                description="可通过 task_id 查看指定处理任务，或通过 version 选择原文件版本。accepted 表示排队，processing 表示处理中，indexed 表示完成，failed 包含失败原因。")
+                description="可通过 task_id 或 version 查询指定处理任务。indexed 表示已发布。counts.image_vision 记录识别、入库异常和素材事实统计。")
     def document_status(document_id: str, task_id: str | None = None, version: int | None = Query(None, ge=1)):
         return service.status(get_run(document_id, task_id, version))
+
+    @router.get("/documents/{document_id}/images", tags=["文档"], summary="查看文档的图片入库明细",
+                description="默认读取当前可检索批次，也可传 task_id 查历史批次。返回图片位置、资产链接、识别状态、错误码及当前批次是否正在处理图片。")
+    def document_images(document_id: str, task_id: str | None = None,
+                        full_caption: bool = Query(False, description="返回已保存的完整视觉描述。默认返回前 240 个字符。")):
+        try:
+            run = get_run(document_id, task_id) if task_id else service.store.active_document_run(document_id)
+            return service.document_images(run, full_caption=full_caption)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except DocumentConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @router.get("/documents/{document_id}/images/retry", tags=["文档"], summary="查看图片重试状态",
+                description="in_progress 表示活动批次仍持有处理锁，可用于跟踪当前图片重试。")
+    def image_retry_status(document_id: str):
+        try:
+            in_progress = service.store.image_retry_in_progress(document_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return JSONResponse({"in_progress": in_progress}, headers=NO_STORE)
+
+    @router.post("/documents/{document_id}/images/retry", tags=["文档"], summary="重试异常图片识别",
+                 description="只重试活动批次的可重试异常图片，并更新相应索引与导出。同批次正在处理时返回 409 和 IMAGE_RETRY_IN_PROGRESS。")
+    def retry_document_images(document_id: str, payload: ImageRetryRequest):
+        try:
+            return service.retry_document_images(document_id, payload)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except ImageRetryInProgress as exc:
+            raise HTTPException(409, {"code": "IMAGE_RETRY_IN_PROGRESS", "message": str(exc)}) from exc
+        except DocumentConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except ModelServiceError as exc:
+            raise HTTPException(502, exc.public_details()) from exc
+        except VectorIndexUnavailable as exc:
+            raise HTTPException(503, exc.public_details()) from exc
 
     @router.delete("/documents/{document_id}", tags=["文档"], summary="删除文档及全部历史版本",
                    description="永久删除指定文档的全部版本、解析批次、原文件、图片、预览与向量。必须填写所属知识库和确认标识；有未完成入库任务时返回 409。文件清理未完成时返回 cleanup_pending=true，服务重启后重试。")
@@ -266,13 +318,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @router.get("/assets/{asset_id}", tags=["来源"], summary="读取原文件与解析资产",
                 description="访问上传响应、任务结果或检索结果中的资产链接。开启认证时可使用已登录会话或服务密钥。")
-    def read_asset(asset_id: str):
+    def read_asset(asset_id: str, request: Request):
         asset = service.store.asset(asset_id)
         if not asset:
             raise HTTPException(404, "资产不存在")
-        path = service.asset_path(asset)
-        if not path.is_file():
-            raise HTTPException(404, "资产文件不存在")
+        files = service.store.files
+        try:
+            size = files.size(asset)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "资产文件不存在") from exc
         headers = {
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'",
@@ -280,7 +334,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.require_login or settings.api_key:
             headers.update(NO_STORE)
         if asset["kind"] == "preview":
-            with path.open("rb") as saved:
+            with files.open(asset, length=min(size, len(PREVIEW_START))) as saved:
                 current = saved.read(len(PREVIEW_START)) == PREVIEW_START.encode("ascii")
             # Historical citations refer to a specific parse run and original file version.
             run = service.store.get_run(asset["parse_run_id"])
@@ -297,10 +351,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         headers["Content-Disposition"] = 'inline; filename="preview.html"'
                         return HTMLResponse(markup, headers=headers)
         inline = asset["kind"] in {"preview", "elements"} or asset["content_type"] in {"image/png", "image/jpeg", "image/gif", "image/webp"}
-        return FileResponse(
-            path, media_type=asset["content_type"], filename=asset["filename"], headers=headers,
-            content_disposition_type="inline" if inline else "attachment",
-        )
+        disposition = "inline" if inline else "attachment"
+        if asset["backend"] == "local":
+            return FileResponse(files.local_path(asset["path"]), media_type=asset["content_type"],
+                                filename=asset["filename"], headers=headers, content_disposition_type=disposition)
+
+        start, stop, status = 0, size, 200
+        headers["Accept-Ranges"] = "bytes"
+        byte_range = re.fullmatch(r"bytes=([0-9]{0,20})-([0-9]{0,20})", request.headers.get("range", "").strip())
+        if byte_range and any(byte_range.groups()) and not request.headers.get("if-range"):
+            first, last = byte_range.groups()
+            if first:
+                start = int(first)
+                stop = min(size, int(last) + 1) if last else size
+            else:
+                start = max(0, size - int(last))
+            if start >= stop:
+                headers["Content-Range"] = f"bytes */{size}"
+                return Response(status_code=416, headers=headers)
+            status = 206
+            headers["Content-Range"] = f"bytes {start}-{stop - 1}/{size}"
+        headers["Content-Length"] = str(stop - start)
+        filename = quote(asset["filename"], safe="")
+        headers["Content-Disposition"] = f"{disposition}; filename*=UTF-8''{filename}"
+
+        def stream():
+            with files.open(asset, offset=start, length=stop - start if status == 206 else 0) as source:
+                while block := source.read(BLOCK_SIZE):
+                    yield block
+
+        return StreamingResponse(stream(), media_type=asset["content_type"], headers=headers, status_code=status)
 
     def execute_search(request: SearchRequest):
         try:
@@ -309,6 +389,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(409, str(exc)) from exc
         except GenerationUnavailable as exc:
             raise HTTPException(503, str(exc)) from exc
+        except VectorIndexUnavailable as exc:
+            raise HTTPException(503, exc.public_details()) from exc
         except ModelServiceError as exc:
             raise HTTPException(502, exc.public_details()) from exc
         except httpx.HTTPError as exc:
@@ -317,7 +399,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, str(exc)) from exc
 
     @router.post("/search", tags=["检索"], summary="自然语言检索与带引用问答",
-                 description="填写 query 和已有 knowledge_base_id。retrieval_method 默认 hybrid，使用向量与 BM25 双路召回并通过 RRF 融合；可选 vector 或 bm25。candidate_k 控制每路候选量，top_k 控制最终数量。mode=answer 增加带引用回答。score 仅用于当前模式排序，retrieval_sources 和 retrieval_ranks 记录召回来源。images 返回已注册的文档原图及其引用编号、来源分块和 image_uri。")
+                 description=("填写 query 和已有 knowledge_base_id。默认使用向量与 BM25 双路召回和 RRF 融合。"
+                              "candidate_k 控制每路候选量，top_k 控制最终数量。mode=answer 生成带引用的回答并核验原文。"
+                              "images 返回可展示的原图。筛选图片或核验识别出找图意图且 images 为空时，"
+                              "image_diagnostics.triggered 为 true，返回主诊断码、summary、检索过程计数、命中文档和知识库统计。"
+                              "summary 同时写入 warnings。其他情况下 triggered 为 false。"))
     def search(request: SearchRequest):
         return execute_search(request)
 

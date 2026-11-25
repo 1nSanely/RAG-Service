@@ -1,5 +1,6 @@
 from datetime import date, datetime, time, timedelta
 from io import BytesIO
+from pathlib import Path
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
@@ -19,10 +20,10 @@ def json_value(value):
     return value
 
 
-def parse_excel(content: bytes, document_id: str, version: int, run_id: str, title: str, max_cells: int):
+def parse_excel(content: bytes | Path, document_id: str, version: int, run_id: str, title: str, max_cells: int):
     builder = DocumentBuilder(document_id, version, run_id, title, PARSER_VERSION)
-    workbook = load_workbook(BytesIO(content), data_only=False)
-    cached_workbook = load_workbook(BytesIO(content), data_only=True)
+    workbook = load_workbook(BytesIO(content) if isinstance(content, bytes) else content, data_only=False)
+    cached_workbook = load_workbook(BytesIO(content) if isinstance(content, bytes) else content, data_only=True)
     scanned_cells = 0
     missing_formulas = 0
     try:

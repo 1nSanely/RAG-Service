@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 from rag_service.api import create_app
 from rag_service.config import Settings
 from rag_service.retrieval import INDEX_VERSION, MAX_QUERY_TERMS, bm25_query, fuse_rankings, lexical_terms
-from test_service import word_bytes
+from test_service import verification_reply, word_bytes
 
 
 def plain_word(text):
@@ -238,9 +238,9 @@ class RetrievalTests(unittest.TestCase):
         self.upload("冷却水温保持二十摄氏度。")
         self.restart(replace(self.settings, chat_model="test-model", chat_api_key="test-key"))
         reply = httpx.Response(200, request=httpx.Request("POST", "https://example.com/chat/completions"), json={"choices": [{"message": {"content": "冷却水温为二十摄氏度。[1]"}}]})
-        with patch.object(self.service.embedder, "embed", side_effect=AssertionError("No embedding")), patch("rag_service.service.httpx.post", return_value=reply) as generate:
+        with patch.object(self.service.embedder, "embed", side_effect=AssertionError("No embedding")), patch("rag_service.service.httpx.post", side_effect=[reply, verification_reply()]) as generate:
             result = self.search("冷却水温", mode="answer")
-            self.assertEqual(generate.call_count, 1)
+            self.assertEqual(generate.call_count, 2)
             self.assertTrue(result["citations"][0]["source_spans"])
             self.assertFalse(result["retrieval"]["embedding_used"])
 

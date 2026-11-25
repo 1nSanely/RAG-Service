@@ -35,6 +35,21 @@ class Settings:
     rerank_candidate_k: int = 30
     rerank_timeout_seconds: float = 8
     soffice_path: str = ""
+    max_office_unpacked_mb: int = 200
+    asset_backend: str = "local"
+    minio_endpoint: str = ""
+    minio_bucket: str = "rag-assets"
+    minio_access_key: str = ""
+    minio_secret_key: str = ""
+    minio_secure: bool = True
+    vector_backend: str = "sqlite"
+    milvus_url: str = ""
+    milvus_token: str = ""
+    embedded_worker: bool = True
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
 
     def __post_init__(self) -> None:
         if not 64 <= self.chunk_size <= 16000:
@@ -43,8 +58,17 @@ class Settings:
             raise ValueError("chunk_overlap must be smaller than chunk_size")
         if not 64 <= self.embedding_dimensions <= 16384:
             raise ValueError("embedding_dimensions must be between 64 and 16384")
-        if self.max_upload_mb <= 0:
-            raise ValueError("max_upload_mb must be positive")
+        if self.max_upload_mb < 1 or self.max_office_unpacked_mb < 1:
+            raise ValueError("File size limits must be positive")
+        if self.asset_backend not in {"local", "minio"}:
+            raise ValueError("RAG_ASSET_BACKEND must be local or minio")
+        if self.asset_backend == "minio" and not all((self.minio_endpoint, self.minio_bucket,
+                                                       self.minio_access_key, self.minio_secret_key)):
+            raise ValueError("MinIO endpoint, bucket and credentials are required")
+        if self.vector_backend not in {"sqlite", "milvus"}:
+            raise ValueError("RAG_VECTOR_BACKEND must be sqlite or milvus")
+        if self.vector_backend == "milvus" and not self.milvus_url.startswith(("http://", "https://")):
+            raise ValueError("RAG_MILVUS_URL must be an HTTP or HTTPS URL")
         if self.embedding_provider not in {"local", "openai-compatible"}:
             raise ValueError("Unknown embedding provider")
         if self.embedding_provider == "openai-compatible" and not self.embedding_api_key:
@@ -96,4 +120,15 @@ class Settings:
             rerank_candidate_k=int(os.getenv("RAG_RERANK_CANDIDATE_K", "30")),
             rerank_timeout_seconds=float(os.getenv("RAG_RERANK_TIMEOUT_SECONDS", "8")),
             soffice_path=os.getenv("RAG_SOFFICE_PATH", ""),
+            max_office_unpacked_mb=int(os.getenv("RAG_MAX_OFFICE_UNPACKED_MB", "200")),
+            asset_backend=os.getenv("RAG_ASSET_BACKEND", "local"),
+            minio_endpoint=os.getenv("RAG_MINIO_ENDPOINT", ""),
+            minio_bucket=os.getenv("RAG_MINIO_BUCKET", "rag-assets"),
+            minio_access_key=os.getenv("RAG_MINIO_ACCESS_KEY", ""),
+            minio_secret_key=os.getenv("RAG_MINIO_SECRET_KEY", ""),
+            minio_secure=os.getenv("RAG_MINIO_SECURE", "true").strip().lower() not in {"0", "false", "no", "off"},
+            vector_backend=os.getenv("RAG_VECTOR_BACKEND", "sqlite"),
+            milvus_url=os.getenv("RAG_MILVUS_URL", ""),
+            milvus_token=os.getenv("RAG_MILVUS_TOKEN", ""),
+            embedded_worker=os.getenv("RAG_EMBEDDED_WORKER", "true").strip().lower() not in {"0", "false", "no", "off"},
         )

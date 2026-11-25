@@ -12,7 +12,7 @@ FORMATS = {
 }
 
 
-def validate_upload(path: Path, filename: str) -> str:
+def validate_upload(path: Path, filename: str, *, max_office_unpacked_mb: int = 200) -> str:
     extension = Path(filename).suffix.lower()
     if extension not in FORMATS:
         raise ValueError("支持 DOCX、PDF、XLSX、PPTX，旧版 DOC、XLS、PPT 请先转换为对应的新格式")
@@ -25,8 +25,10 @@ def validate_upload(path: Path, filename: str) -> str:
     try:
         with ZipFile(path) as package:
             entries = package.infolist()
-            if len(entries) > 10000 or sum(entry.file_size for entry in entries) > 200 * 1024 * 1024:
-                raise ValueError("Office 文件解压后的内容超过当前处理限制")
+            if len(entries) > 10000:
+                raise ValueError("Office 文件内部条目超过 10000 个")
+            if sum(entry.file_size for entry in entries) > max_office_unpacked_mb * 1024 * 1024:
+                raise ValueError(f"Office 文件解压后的内容超过 {max_office_unpacked_mb} MiB")
             if required not in package.namelist() or "[Content_Types].xml" not in package.namelist():
                 raise ValueError("文件缺少对应 Office 格式必需的文档结构")
             if any(entry.flag_bits & 1 for entry in entries):
@@ -36,7 +38,7 @@ def validate_upload(path: Path, filename: str) -> str:
     return content_type
 
 
-def parse_document(content: bytes, filename: str, document_id: str, version: int, run_id: str, settings):
+def parse_document(content: bytes | Path, filename: str, document_id: str, version: int, run_id: str, settings):
     title = Path(filename).stem
     extension = Path(filename).suffix.lower()
     arguments = (content, document_id, version, run_id, title)

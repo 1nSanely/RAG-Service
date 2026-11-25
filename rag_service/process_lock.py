@@ -1,20 +1,25 @@
 import os
+import time
 from pathlib import Path
 
 
 class ProcessLock:
-    """Keep crash recovery exclusive to one process per data directory."""
+    """An advisory file lock shared by processes using the same data directory."""
 
     def __init__(self, path: Path):
         self.path = path
         self.file = None
 
-    def acquire(self) -> None:
+    def acquire(self, *, timeout: float = 0) -> None:
+        deadline = time.monotonic() + timeout
+        while not self.try_acquire():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("数据目录已被另一服务进程使用，请使用单进程启动或选择另一数据目录")
+            time.sleep(min(0.05, remaining))
+
+    def try_acquire(self) -> bool:
         handle = self.path.open("a+b")
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"0")
-            handle.flush()
         handle.seek(0)
         try:
             if os.name == "nt":
@@ -23,10 +28,11 @@ class ProcessLock:
             else:
                 import fcntl
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
+        except OSError:
             handle.close()
-            raise RuntimeError("数据目录已被另一服务进程使用，请使用单进程启动或选择另一数据目录") from exc
+            return False
         self.file = handle
+        return True
 
     def release(self) -> None:
         if self.file is None:

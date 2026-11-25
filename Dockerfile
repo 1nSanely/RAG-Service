@@ -16,9 +16,12 @@ RUN sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.l
 WORKDIR /app
 COPY pyproject.toml ./
 COPY rag_service/ ./rag_service/
-RUN pip install --no-cache-dir . \
+RUN --mount=type=cache,target=/root/.cache/pip pip install --disable-pip-version-check . \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin rag \
     && install -d -o rag -g rag /data
+
+ENV RAG_MAX_UPLOAD_MB=256 \
+    RAG_MAX_OFFICE_UNPACKED_MB=512
 
 USER rag
 EXPOSE 8000

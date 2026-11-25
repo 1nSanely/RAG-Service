@@ -2,7 +2,7 @@
 
 当前版本支持 DOCX、PDF、XLSX、PPTX 上传、异步解析、目录提取、统一 JSON、Markdown 导出、分块向量化、BM25 全文索引、双路混合检索和模型重排。段落、表格和内嵌图片共用同一元素协议，检索结果携带来源元素、目录路径、原文件链接和预览锚点。
 
-服务采用 FastAPI、SQLite 和本地文件存储。默认使用可离线运行的文本特征向量，配置 OpenAI 兼容 Embedding 服务后可以使用语义向量。可选的回答生成通过兼容的 Chat Completions 服务调用。
+服务采用 FastAPI。Docker 版使用 SQLite 管理元数据和 BM25 全文索引，MinIO 管理原文件与解析资产，Milvus 执行向量召回。默认使用可离线运行的文本特征向量，配置 OpenAI 兼容 Embedding 服务后可以使用语义向量。可选的回答生成通过兼容的 Chat Completions 服务调用。
 
 ## 启动
 
@@ -30,14 +30,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\start_service.ps1
 
 ## Docker Compose 启动
 
-启动 Docker 的 Linux 引擎后，在项目目录执行以下命令。
+启动 Docker 的 Linux 引擎后，在项目目录执行以下命令。凭证脚本首次生成随机密钥，重复执行时使用已有文件。
 
 ```powershell
-docker compose up -d --build
+.\.venv\Scripts\python.exe .\scripts\init_storage_env.py
+docker compose up -d --build --wait
 docker compose ps
 ```
 
-容器版默认监听本机 `18000` 端口，使用独立的命名卷保存 SQLite、原文和解析资产。镜像内置 LibreOffice 与中文字体。启动后可以注册账号，通过工作台上传文件并验证检索和原文预览。[容器工作台](http://localhost:18000/docs) · [健康检查](http://localhost:18000/health)
+Linux 上可用 `python3 scripts/init_storage_env.py` 生成凭证。MinIO 镜像从固定版本社区版源码构建，首次启动会下载 Go 依赖和 Milvus、etcd 镜像。容器版默认监听本机 `18000` 端口，MinIO、Milvus 与 etcd 通过 Compose 内部网络访问。应用镜像内置 LibreOffice 与中文字体。[容器工作台](http://localhost:18000/docs) · [健康检查](http://localhost:18000/health)
 
 | 配置 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -45,8 +46,51 @@ docker compose ps
 | `RAG_IMPORT_DIR` | `./data/imports` | 只读挂载到 `/imports` 的宿主机资料目录 |
 | `RAG_PYTHON_IMAGE` | `python:3.11-slim-bookworm` | 构建使用的 Python 基础镜像，可指定已拉取的兼容镜像 |
 | `RAG_DOCKER_ENV_FILE` | `.env.docker` | 容器专用的可选环境变量文件 |
+| `RAG_STORAGE_ENV_FILE` | `./data/storage.env` | 初始化脚本生成的对象存储凭证文件 |
+| `RAG_WORKER_COUNT` | `2` | Docker Compose 中独立解析 Worker 的进程数 |
 
 容器默认使用本地文本向量。需要接入云模型时，将对应的模型配置写入 `.env.docker`，再执行 `docker compose up -d` 应用配置。用 `docker compose logs rag` 查看运行日志，用 `docker compose stop` 停止服务并保留命名卷。
+
+容器版的网页上传和目录导入各支持单文件最多 256 MiB，Office 文件解压后的总大小上限为 512 MiB。可在 `.env.docker` 中用 `RAG_MAX_UPLOAD_MB` 和 `RAG_MAX_OFFICE_UNPACKED_MB` 修改这两个值，再执行 `docker compose up -d`，从 `/health` 查看实际生效的上限。PDF 和 PPTX 仍按最多 200 页或张处理，XLSX 默认最多处理 20 万个单元格。
+
+### 存储与迁移
+
+| 组件 | Docker 部署中的职责 |
+| --- | --- |
+| SQLite | 文档、版本、任务、解析结构、账号与对话，以及 FTS5 的 BM25 倒排索引。保留分块向量副本，供重建 Milvus 索引。 |
+| MinIO | `rag-assets` 桶保存原文件、图片、预览与导出资产。应用仍通过受认证的 `/v1/assets/{asset_id}` 提供访问。`rag-vectors` 桶承载 Milvus 的对象数据。 |
+| Milvus | 按嵌入模型指纹和向量维度组织向量集合，基于活动解析批次和内容类型做余弦召回。etcd 保存 Milvus 元数据。 |
+
+升级后，应用启动时会从 SQLite 同步已发布分块的已有向量。若命名卷内还有旧版的本地原文件和解析资产，执行下面的命令将其复制到 MinIO，逐件校验 SHA-256 后切换资产记录。命令可重复执行，保留本地副本供核验。
+
+```powershell
+docker compose exec -T rag python -m rag_service.migrate_assets
+```
+
+`/health` 的 `asset_storage` 和 `vector_storage` 显示所用后端。命名卷分别保存 SQLite、MinIO、Milvus 和 etcd 的持久化数据。Windows 本地启动默认继续使用 SQLite 与本地文件。
+
+### 解析 Worker
+
+Docker 默认启动一个 `rag` API 容器和两个 `rag-worker` 容器。它们共享同一单机数据卷及模型配置。可在 Compose 的 `.env` 或终端中设置 `RAG_WORKER_COUNT`，也可用以下命令临时切换到一个 Worker 进行对比。
+
+```powershell
+docker compose up -d --scale rag-worker=1
+docker compose ps
+```
+
+`/health` 的 `worker_count` 显示当前可领取任务的 Worker 进程数。任务接口提供 `created_at`、最近一次开始处理的 `started_at` 和 `updated_at`。对没有重试的新任务，可用 `started_at - created_at` 计算排队时间。`indexed` 时的 `updated_at` 表示索引发布时刻。
+
+### 从挂载目录增量入库
+
+把 DOCX、PDF、XLSX、PPTX 放入宿主机的 `data/imports`，然后将它们导入已有知识库。
+
+```powershell
+docker compose exec -T rag python -m rag_service.import_directory --knowledge-base default
+```
+
+命令递归扫描并提交任务，由正在运行的 Worker 完成解析和索引。JSON 输出包含相对路径、文档和任务标识、提交错误以及缺失文件。在“文档入库与管理”中查看状态，显示“可检索”后即可检索并打开来源原文。
+
+同一知识库和扫描目录下，相对路径对应同一文档。内容和处理配置相同的文件复用原任务，失败任务可通过再次扫描重试，内容变化时增加一个版本。移动或删除源文件后，完整扫描会标记该路径缺失，已入库的版本仍可检索，也可通过文档管理删除。用 `--subdir` 可将 `/imports` 下的某个子目录作为独立来源扫描，同一批资料请持续使用同一个扫描目录。
 
 ## 页面功能与使用
 
@@ -140,6 +184,9 @@ python3 -m venv .venv
 | DELETE | `/v1/documents/{document_id}` | 删除文档全部版本，必须填写 `knowledge_base_id` 和 `confirm=document_id` 查询参数 |
 | GET | `/v1/documents/{document_id}/directory` | 读取解析目录，可传 `task_id` |
 | GET | `/v1/documents/{document_id}/elements` | 读取标准元素数组，可传 `task_id` |
+| GET | `/v1/documents/{document_id}/images` | 查看图片识别明细，可传 `task_id` 查历史，或传 `full_caption=true` 读取完整视觉描述 |
+| GET | `/v1/documents/{document_id}/images/retry` | 查看活动批次是否正在处理图片 |
+| POST | `/v1/documents/{document_id}/images/retry` | 用 `asset_ids` 选择异常图片，留空重试全部可重试项。`include_limit_reached` 默认为 `true` |
 | POST | `/v1/search` | 按知识库检索，支持文档和元素类型过滤 |
 | GET | `/v1/assets/{asset_id}` | 读取原文件、图片、JSON、Markdown 或预览 |
 | GET | `/health` | 查看服务与 Worker 状态 |
@@ -157,6 +204,12 @@ curl.exe -X POST http://127.0.0.1:8000/v1/documents -H "X-API-Key: $env:RAG_API_
 ```
 
 上传返回 HTTP 202。调用响应中的 `status_url`，等待 `status` 变为 `indexed`。`failed` 会返回失败阶段和原因，`is_active` 表示该批次是否供新查询使用。
+
+文档的 `counts.image_vision` 汇总图片完成数、异常数和素材事实。工作台的「查看解析 → 图片明细」可查看具体错误，支持按图重试。单图失败时，正文、表格和可用图片仍可发布。纯色或空白图、原图模糊作为素材事实记录。
+
+当筛选类型包含图片，或回答核验识别出找图意图，且最终没有返回图片时，检索会在 `image_diagnostics` 中返回主诊断码 `primary_code`、过程计数 `pipeline`、命中批次和知识库活动批次的图片统计。`summary` 同时出现在 `warnings` 和对话中。工作台的「检索详情 → 图片诊断」可查看诊断码及相关异常文档。诊断复用本次检索、核验及已有入库记录。其他查询的 `image_diagnostics.triggered` 为 `false`。
+
+`pipeline.dropped_at_display` 会区分原图缺失、对象存储暂时不可读、展示格式限制、核验大小或张数限制，以及核验未完成。排序截断包含最高位次和对应文档名。知识库计数仅覆盖当前已发布批次提取到的图片。
 
 检索请求示例如下。
 
@@ -192,17 +245,17 @@ curl.exe -X POST http://127.0.0.1:8000/v1/documents -H "X-API-Key: $env:RAG_API_
 
 BM25 使用 Jieba 搜索分词、停用词过滤、全半角和大小写规范化，保留型号与小数，并为 `LASER-900` / `LASER900`、`2.5 kW` / `2.5kW` 建立匹配别名。查询词采用 OR 召回，最多保留 64 个去重词元；这是关键词相关性检索，不提供布尔查询语法或严格数值范围过滤。用户输入先编码为安全词元，不会作为 FTS 操作符执行。图像通过已入库的 OCR、图注和 VLM 描述参与匹配。
 
-`candidate_k` 默认 50、最大 200，表示每路保留多少个候选，实际至少为 `top_k`；`top_k` 默认 5、最大 50，控制最终返回数量。每路都在知识库、文档和类型过滤后选取候选。两路读取同一批已发布版本，再执行模型调用和融合。
+`candidate_k` 默认 50、最大 200，表示每路保留多少个候选，实际至少为 `top_k`；`top_k` 默认 5、最大 50，控制最终返回数量。每路依据同一 SQLite 读事务确定的活动版本应用知识库、文档和类型过滤。Docker 版向量通道由 Milvus 评分，返回前用 SQLite 再次校验活动批次。
 
 混合召回分数为 `Σ 1 / (60 + 通道内排名)`，不直接相加 BM25 和余弦原始分。响应根字段 `retrieval` 记录两路候选数量、实际候选上限、是否调用嵌入模型和 RRF 参数。每个命中提供 `retrieval_sources`、`retrieval_ranks`、`vector_score` 和 `bm25_score`。单路 BM25 分数将 SQLite 的负评分转为正数，越大越靠前；向量模式保留正余弦相似度。未重排时 `score` 为召回分，`score_method` 标记对应方法；重排成功时改为模型重排分。不同评分方法不宜直接比较，也不表示答案置信度。
 
 `retrieval_method=bm25` 且 `mode=search` 不调用嵌入或生成模型，现有向量配置变化后仍能检索；开启重排时仍会调用重排模型。设置 `rerank=false` 可关闭该调用。`mode=answer` 另外调用已配置的生成模型。混合和向量模式校验入库与查询的嵌入配置，配置不同返回 409。
 
-嵌入与回答生成请求遇到连接失败、超时、HTTP 429 或可重试的服务端错误时，最多尝试 3 次，重试等待计入同一阶段的时间预算。查询嵌入预算为 20 秒，回答生成预算为 55 秒；认证、余额、模型名称及输入格式等错误直接反馈原因。日志记录失败阶段、模型、尝试次数、状态码和上游请求 ID，不记录密钥、请求正文或图像。
+嵌入、草稿生成与回答核验遇到连接失败、超时、HTTP 429 或可重试的服务端错误时，最多尝试 3 次，重试等待计入阶段预算。查询嵌入预算为 20 秒。带引用的回答从检索开始分配 80 秒预算，草稿和核验各自最多使用其中的 45 秒。阶段剩余时间不足以再给模型 10 秒时，结束本次调用并返回当前检索结果。日志记录失败阶段、模型、尝试次数、耗时、状态码和上游请求 ID。
 
-混合检索的嵌入请求失败且已有 BM25 命中时，自动使用 BM25 返回原文并给出提示。`retrieval.requested_method` 记录请求方式，`retrieval.method` / `retrieval_method` 记录实际方式，`retrieval.degraded=true`、`retrieval.error` 和 `warnings` 解释原因；评分方法相应切换为 BM25。仅向量模式失败或没有关键词命中时返回 HTTP 502，`detail` 包含 `stage`、`code`、`message`、`retryable` 和上游状态码。
+混合检索的嵌入请求或 Milvus 召回失败且已有 BM25 命中时，使用 BM25 返回原文并给出提示。`retrieval.requested_method` 记录请求方式，`retrieval.method` / `retrieval_method` 记录实际方式，`retrieval.degraded=true`、`retrieval.error` 和 `warnings` 解释原因。向量单路或无可用 BM25 命中时，嵌入请求失败返回 HTTP 502，Milvus 不可用返回 HTTP 503。
 
-检索成功但回答生成失败时，接口仍返回 HTTP 200 和已检索的 `results`，`generation.status=failed`、`generation.error` 说明失败原因，不返回未经引用校验的回答。成功时 `generation.status=completed`，无来源时为 `no_sources`。页面显示提示、来源片段及“重试回答”；失败请求也可直接重试，沿用原问题和设置，保留当前输入草稿。调用方应检查 `generation.status`，不能只根据 HTTP 200 判断生成成功。
+草稿使用命中的文字、表格及图片已有描述，原图像素在后续核验阶段发送。检索成功但模型调用失败时，接口返回 HTTP 200 和已检索的 `results`，从 `generation.status=failed` 和 `generation.error` 可区分草稿或核验失败。页面保留来源片段并提供“重试回答”，草稿失败时保留的图片标为“候选原图（待核验）”。回答成功时 `generation.status=completed`，无来源时为 `no_sources`。
 
 首次启动新版服务时，自动从当前活动分块的 `search_text` 回填全文索引，不重新解析、OCR 或向量化。分词版本变化或索引映射缺失时会重建。新版本发布时在同一事务内替换全文索引；更新失败保留旧版本，删除文档或知识库同步移除全文记录。历史解析资产继续按既有版本策略保留。
 
@@ -299,9 +352,9 @@ data/
   tmp/              上传临时文件
 ```
 
-后台 Worker 从 SQLite 领取任务，任务状态随阶段持久化。服务重启后恢复处理中断的任务。解析、分块、向量及资产准备完成后，通过一个数据库事务发布索引和活动版本。新版本处理失败时，查询继续使用此前发布的版本。
+Docker 上传先将原文件写入 MinIO，再用短 SQLite 事务登记文档版本与解析任务。并发上传在登记时再次检查内容哈希和处理配置，保留有效任务所引用的对象。失败、中断或重复提交的临时对象可通过持久化记录清理。
 
-当前采用一个 API 进程和一个内置 Worker 线程，使用数据目录锁防止多个进程同时恢复任务。通过 `python -m rag_service` 启动时会使用该配置。向量以 JSON 数组保存，向量召回时扫描当前知识库的活动分块；BM25 使用 SQLite FTS5 倒排索引，两者复用同一分块与来源引用。运行环境需要支持 FTS5 的 SQLite。扩大规模时可替换为独立向量索引、全文检索服务和任务队列。
+后台 Worker 从 SQLite 领取任务并独占对应的任务锁。Worker 意外退出时，其他 Worker 可以接管处理中的任务。Docker 先向 Milvus 写入分块向量，再在 SQLite 事务中发布活动批次和 FTS5 全文索引。旧批次和旧版本可以晚于新批次完成，活动版本按登记顺序选择最新的成功结果。本地启动默认内置一个 Worker 线程，并在应用层计算 JSON 向量的余弦相似度。
 
 ## 验证与当前范围
 

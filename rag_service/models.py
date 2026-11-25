@@ -146,4 +146,18 @@ class SearchRequest(BaseModel):
     candidate_k: int = Field(default=50, ge=1, le=200, description="每一路最多保留的候选数量，实际至少为 top_k；融合、按需重排后再取 top_k。")
     rerank: bool = Field(default=True, description="服务器配置了重排模型时，默认对召回候选重排后再取 top_k；false 跳过重排。")
     filters: SearchFilters = Field(default_factory=SearchFilters)
-    mode: Literal["search", "answer"] = Field(default="search", description="search 返回原文片段，answer 另外调用已配置的生成模型回答并附来源引用。")
+    mode: Literal["search", "answer"] = Field(default="search", description="search 返回原文片段，answer 生成带引用的回答并复核原文。")
+
+
+class AnswerVerification(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    status: Literal["supported", "revised", "insufficient"]
+    answer: str | None
+    image_requested: bool
+    matched_images: list[Annotated[int, Field(ge=1)]]
+
+
+class ImageRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_ids: list[str] = Field(default_factory=list, description="指定要重试的图片资产。留空选择活动批次可重试的异常图片。")
+    include_limit_reached: bool = Field(default=True, description="允许重试此前超出单文档识别上限的图片。")

@@ -6,8 +6,8 @@
   <title>知识库工作台</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/theme.css?v=20261118">
-  <link rel="stylesheet" href="/static/workbench.css?v=20261120.3">
-  <script src="/static/workbench.js?v=20261120.3" defer></script>
+  <link rel="stylesheet" href="/static/workbench.css?v=20261201.1">
+  <script src="/static/workbench.js?v=20261201.3" defer></script>
 </head>
 <body>
   <section id="account-gate" class="account-gate" role="main" aria-labelledby="account-heading">
@@ -91,27 +91,28 @@
           <section class="panel upload-panel" aria-labelledby="upload-title">
             <div class="panel-heading"><div><h2 id="upload-title">添加文档</h2><p>解析、分块和向量化会在上传后自动执行。</p></div></div>
             <form id="upload-form">
-              <input type="file" id="document-file" accept=".docx,.pdf,.xlsx,.pptx" class="visually-hidden">
+              <input type="file" id="document-file" accept=".docx,.pdf,.xlsx,.pptx" class="visually-hidden" multiple>
               <label for="document-file" id="dropzone" class="dropzone" tabindex="0">
                 <span class="upload-symbol" aria-hidden="true">↑</span>
-                <strong id="file-label">拖拽文件到此处，或<span>选择文件</span></strong>
+                <strong>拖入一份或多份文件，或<span>选择文件</span></strong>
                 <span class="dropzone-note" id="upload-limit">DOCX · PDF · XLSX · PPTX</span>
               </label>
-              <details class="advanced-options"><summary>更新已有文档</summary><label for="update-document-id">原文档 ID</label><input id="update-document-id" placeholder="填写 document_id，新文件留空" autocomplete="off"><p>文件内容变化时建立新版本，处理完成后发布。</p></details>
-              <div class="upload-footer"><span id="upload-destination">将添加到 default 知识库</span><button class="primary-button" id="upload-button" type="submit" disabled>上传并入库 <span aria-hidden="true">↗</span></button></div>
+              <p id="upload-selection-message" class="upload-note" role="status" hidden></p>
+              <ul id="upload-selection" class="upload-file-list" aria-label="待上传文件" hidden></ul>
+              <details class="advanced-options"><summary>更新已有文档</summary><label for="update-document-id">原文档 ID</label><input id="update-document-id" placeholder="填写 document_id，新文件留空" autocomplete="off"><p>每次更新选择一份文件，处理完成后发布新版本。</p></details>
+              <p id="upload-update-message" class="upload-note" role="status" hidden></p>
+              <div class="upload-footer"><span id="upload-destination">将添加到 default 知识库</span><button class="primary-button" id="upload-button" type="submit" disabled>上传并入库</button></div>
             </form>
-            <div id="upload-progress" class="upload-progress" aria-live="polite" hidden>
-              <div class="progress-heading"><strong id="upload-status-title">正在上传</strong><span id="upload-status-detail"></span></div>
-              <ol class="stage-list" id="stage-list"><li>接收文件</li><li>解析内容</li><li>建立索引</li><li>可以检索</li></ol>
-              <p id="upload-status-message"></p>
-              <button class="text-button" type="button" id="view-upload" hidden>查看解析结果 →</button>
-            </div>
+            <section id="upload-progress" class="upload-progress" aria-labelledby="upload-progress-title" hidden>
+              <div class="progress-heading"><h3 id="upload-progress-title">上传进度</h3><span id="upload-summary" role="status"></span></div>
+              <ul id="upload-results" class="upload-file-list" aria-label="已提交文件"></ul>
+            </section>
           </section>
 
           <aside class="panel getting-started">
             <h2>第一次使用</h2>
             <ol class="getting-started-list">
-              <li><strong>上传资料</strong><p>选择文件，使用上方的知识库标识归集文档。</p></li>
+              <li><strong>上传资料</strong><p>选择或拖入一份或多份文件，上传到上方选中的知识库。</p></li>
               <li><strong>等待可以检索</strong><p>文档列表会自动更新解析进度和处理结果。</p></li>
               <li><strong>提问并核对原文</strong><p>在知识检索中描述问题，打开来源查看对应内容。</p></li>
             </ol>
@@ -181,7 +182,16 @@
                 </div>
               </div>
             </section>
-            <section class="context-section"><div class="context-section-heading"><h3>本次检索</h3><span id="context-result-count" class="context-count">尚未提问</span></div><p id="context-query" class="context-query">发起提问后，查看命中片段和原文位置。</p><p id="context-result-meta" class="context-note"></p><div id="context-sources" class="context-sources"></div></section>
+            <section class="context-section">
+              <div class="context-section-heading"><h3>本次检索</h3><span id="context-result-count" class="context-count">尚未提问</span></div>
+              <p id="context-query" class="context-query">发起提问后，查看命中片段和原文位置。</p>
+              <p id="context-result-meta" class="context-note"></p>
+              <details id="context-image-diagnostics" class="context-image-diagnostics" hidden>
+                <summary>图片诊断</summary>
+                <div id="context-image-diagnostic-body"></div>
+              </details>
+              <div id="context-sources" class="context-sources"></div>
+            </section>
             <section id="selected-source" class="context-section" hidden><div class="context-section-heading"><h3>来源定位</h3><span id="source-number" class="context-count"></span></div><h4 id="source-filename" class="source-filename"></h4><p id="source-section" class="source-section"></p><dl id="source-metadata" class="source-metadata"></dl><div id="source-locations" class="source-locations"></div><details class="source-text"><summary>查看完整命中片段</summary><p id="source-text"></p></details><div class="source-actions"><button type="button" id="source-preview" class="small-button">查看原文 ↗</button><button type="button" id="source-download" class="text-button">下载原文件</button></div><details class="source-json"><summary>元素与片段引用</summary><pre id="source-spans"></pre></details></section>
             <section class="context-section context-models"><h3>模型状态</h3><dl><dt>语义检索</dt><dd id="context-embedding">正在读取</dd><dt>候选重排</dt><dd id="context-rerank">正在读取</dd><dt>回答生成</dt><dd id="context-generation">正在读取</dd><dt>图片入库理解</dt><dd id="context-vision">正在读取</dd></dl></section>
           </div>
@@ -201,7 +211,7 @@
             </section>
             <section class="panel guide-section">
               <h2><span class="guide-step-index" aria-hidden="true">02</span>上传并管理文档</h2>
-              <p>在<strong>文档入库与管理</strong>选择文件，点击<strong>上传并入库</strong>。页面会自动更新进度，状态变为<strong>可检索</strong>后，就能在同一个知识库中提问。</p>
+              <p>在<strong>文档入库与管理</strong>选择或拖入一份或多份文件，点击上传。可逐份查看入库进度，状态变为<strong>可检索</strong>后，就能在同一个知识库中提问。</p>
               <dl class="status-explanation">
                 <div><dt><span class="status-pill queued">排队中</span></dt><dd>已接收，等待处理</dd></div>
                 <div><dt><span class="status-pill processing">处理中</span></dt><dd>正在解析或建立索引</dd></div>
@@ -324,8 +334,10 @@
         <button type="button" id="preview-locate" class="text-button" hidden>定位命中</button>
       </div>
     </div>
+    <p id="inspector-image-retry-note" class="inspector-image-retry-note" role="status" hidden></p>
     <div id="inspector-message" class="inspector-message" role="status"></div>
     <iframe id="preview-frame" title="原文预览" sandbox="" hidden></iframe>
+    <section id="inspector-images" class="inspector-images" aria-label="图片明细" hidden></section>
     <pre id="inspector-code" class="inspector-code" hidden></pre>
     <div class="inspector-footer"><button id="copy-document-id" class="text-button" type="button">复制文档 ID</button><button id="inspector-download" class="secondary-button" type="button">下载原文件</button></div>
   </dialog>

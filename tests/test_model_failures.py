@@ -1,3 +1,4 @@
+import json
 import tempfile
 import time
 import unittest
@@ -11,7 +12,7 @@ from rag_service.api import create_app
 from rag_service.config import Settings
 from rag_service.embeddings import Embedder
 from rag_service.model_gateway import ModelServiceError, request_model
-from test_service import word_bytes
+from test_service import verification_reply, word_bytes
 
 
 def reply(status=200, body=None, headers=None):
@@ -125,12 +126,45 @@ class SearchModelFailureTests(unittest.TestCase):
         return self.client.post("/v1/search", json={"query": "冷却水温", "mode": "answer", **fields})
 
     def test_transient_generation_error_recovers_automatically(self):
-        with patch("rag_service.service.httpx.post", side_effect=[reply(503), reply()]) as post, patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch("rag_service.service.httpx.post", side_effect=[reply(503), reply(), verification_reply()]) as post, patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             response = self.search()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["generation"]["status"], "completed")
         self.assertTrue(response.json()["citations"])
-        self.assertEqual(post.call_count, 2)
+        self.assertEqual(post.call_count, 3)
+
+    def test_verification_revises_an_answer_with_a_valid_citation_and_wrong_value(self):
+        draft = reply(body={"choices": [{"message": {"content": "功率为 25 W。[1]"}}]})
+        verified_answer = "功率为 2.5 kW。[1]"
+        review = verification_reply(status="revised", answer=verified_answer)
+        with patch("rag_service.service.httpx.post", side_effect=[draft, review]) as post:
+            result = self.search(query="功率", retrieval_method="bm25", top_k=1).json()
+        evidence = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"][0]["text"])
+        self.assertEqual(evidence["draft"], "功率为 25 W。[1]")
+        self.assertIn("2.5 kW", evidence["sources"][0]["text"])
+        self.assertEqual(result["verification"]["status"], "revised")
+        self.assertEqual(result["answer"], verified_answer)
+        self.assertEqual(result["citations"][0]["chunk_id"], result["results"][0]["chunk_id"])
+
+    def test_verification_withholds_answer_when_evidence_is_insufficient(self):
+        with patch("rag_service.service.httpx.post", side_effect=[reply(), verification_reply(status="insufficient")]):
+            result = self.search().json()
+        self.assertEqual(result["verification"]["status"], "insufficient")
+        self.assertIn("资料不足", result["answer"])
+        self.assertEqual(result["citations"], [])
+        self.assertGreater(result["total"], 0)
+
+    def test_failed_or_invalid_verification_keeps_sources_and_withholds_draft(self):
+        failures = [reply(401), reply(), verification_reply(status="revised", answer="错误引用 [99]")]
+        for failure in failures:
+            with self.subTest(failure=failure.status_code), patch("rag_service.service.httpx.post", side_effect=[reply(), failure]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+                result = self.search().json()
+                self.assertEqual(result["generation"]["status"], "failed")
+                self.assertEqual(result["generation"]["error"]["stage"], "verification")
+                self.assertEqual(result["verification"]["status"], "failed")
+                self.assertNotIn("answer", result)
+                self.assertEqual(result["citations"], [])
+                self.assertGreater(result["total"], 0)
 
     def test_generation_failure_preserves_retrieved_sources_and_reports_stage(self):
         with patch("rag_service.service.httpx.post", side_effect=lambda *args, **kwargs: reply(503)) as post, patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):

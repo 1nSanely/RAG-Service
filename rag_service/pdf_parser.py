@@ -2,6 +2,7 @@ import re
 import unicodedata
 from io import BytesIO
 from math import ceil, floor
+from pathlib import Path
 from threading import Lock
 
 import pdfplumber
@@ -182,9 +183,9 @@ def link_continued_table(previous, elements):
     return tables[-1]
 
 
-def parse_pdf(content: bytes, document_id: str, version: int, run_id: str, title: str, max_pages: int):
+def parse_pdf(content: bytes | Path, document_id: str, version: int, run_id: str, title: str, max_pages: int):
     builder = DocumentBuilder(document_id, version, run_id, title, PARSER_VERSION)
-    with pdfplumber.open(BytesIO(content)) as document:
+    with pdfplumber.open(BytesIO(content) if isinstance(content, bytes) else content) as document:
         if len(document.pages) > max_pages:
             raise ValueError(f"PDF 超过当前页数限制 {max_pages}，可调整 RAG_MAX_DOCUMENT_PAGES")
         previous_table = None

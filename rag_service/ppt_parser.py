@@ -1,5 +1,6 @@
 import math
 from io import BytesIO
+from pathlib import Path
 
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
@@ -31,9 +32,9 @@ def slide_shapes(shapes, transform=(1.0, 1.0, 0.0, 0.0), reliable=True):
             yield shape, box if reliable else None
 
 
-def parse_pptx(content: bytes, document_id: str, version: int, run_id: str, title: str, max_slides: int):
+def parse_pptx(content: bytes | Path, document_id: str, version: int, run_id: str, title: str, max_slides: int):
     builder = DocumentBuilder(document_id, version, run_id, title, PARSER_VERSION)
-    presentation = Presentation(BytesIO(content))
+    presentation = Presentation(BytesIO(content) if isinstance(content, bytes) else str(content))
     if len(presentation.slides) > max_slides:
         raise ValueError(f"PPT 超过当前幻灯片数量限制 {max_slides}，可调整 RAG_MAX_DOCUMENT_PAGES")
     for number, slide in enumerate(presentation.slides, start=1):

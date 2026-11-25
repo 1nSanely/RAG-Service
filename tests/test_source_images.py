@@ -10,8 +10,9 @@ import httpx
 from fastapi.testclient import TestClient
 
 from rag_service.api import create_app
+from rag_service.asset_storage import AssetStorageUnavailable
 from rag_service.config import Settings
-from test_service import PNG, word_bytes
+from test_service import PNG, verification_reply, word_bytes
 
 
 class SourceImageTests(unittest.TestCase):
@@ -66,38 +67,91 @@ class SourceImageTests(unittest.TestCase):
 
     def test_answer_instructs_the_model_to_cite_real_images_and_removes_fabricated_urls(self):
         reply = self.reply(text="图片对应资料 [1]。\n![image1.png](https://example.com/image1.png)")
-        with patch("rag_service.service.httpx.post", return_value=reply) as post:
+        review = verification_reply(image_requested=True, matched_images=[1])
+        with patch("rag_service.service.httpx.post", side_effect=[reply, review]) as post:
             result = self.search(mode="answer")
         self.assertEqual(result["generation"]["status"], "completed")
         self.assertNotIn("example.com", result["answer"])
-        self.assertIn("文档原图", result["answer"])
+        self.assertEqual(result["verification"], {"status": "supported", "checked_images": 1, "matched_images": 1})
         self.assertEqual(result["citations"][0]["number"], 1)
-        body = post.call_args.kwargs["json"]
+        body = post.call_args_list[0].kwargs["json"]
         self.assertIn("不得编造图片网址", body["messages"][0]["content"])
         content = body["messages"][1]["content"]
         source = json.loads(content[0]["text"])["sources"][0]
         self.assertEqual(source["images"][0]["asset_id"], result["images"][0]["asset_id"])
+        self.assertEqual(source["text"], "")
+        self.assertNotIn("caption", source["images"][0])
+        self.assertIn("冷却系统工程图", result["results"][0]["search_text"])
+        self.assertEqual(result["images"][0]["caption"], "文档原图")
         self.assertTrue(content[2]["image_url"]["url"].startswith("data:image/png;base64,"))
+        verification_content = post.call_args.kwargs["json"]["messages"][1]["content"]
+        self.assertEqual(verification_content[2], content[2])
+
+    def test_answer_omits_images_rejected_by_visual_verification(self):
+        review = verification_reply(status="insufficient", image_requested=True)
+        with patch("rag_service.service.httpx.post", side_effect=[self.reply(), review]):
+            result = self.search(mode="answer")
+        self.assertEqual(result["verification"], {"status": "insufficient", "checked_images": 1, "matched_images": 0})
+        self.assertEqual(result["images"], [])
+        diagnostics = result["image_diagnostics"]
+        self.assertEqual(diagnostics["primary_code"], "IMAGES_REJECTED_BY_VERIFICATION")
+        self.assertEqual(result["warnings"], [diagnostics["summary"]])
+        self.assertTrue(result["results"][0]["elements"])
+
+    def test_verification_cannot_accept_an_image_whose_pixels_were_not_sent(self):
+        review = verification_reply(image_requested=True, matched_images=[1])
+        with patch.object(self.service.store.files, "size", return_value=10 * 1024 * 1024), patch("rag_service.service.httpx.post", side_effect=[self.reply(), review]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+            result = self.search(mode="answer")
+        self.assertEqual(result["generation"]["error"]["stage"], "verification")
+        self.assertEqual(result["images"], [])
+        self.assertTrue(result["results"])
+
+    def test_verification_failure_with_image_filter_does_not_count_as_rejection(self):
+        with patch("rag_service.service.httpx.post", side_effect=[self.reply(), self.reply(text="{invalid")]), \
+                self.assertLogs("rag_service.model_gateway", level="WARNING"):
+            result = self.search(mode="answer")
+        self.assertEqual(result["generation"]["status"], "failed")
+        self.assertEqual(result["images"], [])
+        diagnostics = result["image_diagnostics"]
+        self.assertEqual(diagnostics["primary_code"], "IMAGES_DROPPED_AT_DISPLAY")
+        self.assertEqual(diagnostics["pipeline"]["rejected_by_verification"], 0)
+        self.assertEqual(diagnostics["pipeline"]["dropped_at_display"]["verification_unavailable"], 1)
 
     def test_images_are_deduplicated_and_must_belong_to_the_source_run(self):
         hit = self.search()["results"][0]
-        self.assertEqual(len(self.service._source_images([hit, copy.deepcopy(hit)])), 1)
+        images, dropped = self.service._source_images([hit, copy.deepcopy(hit)])
+        self.assertEqual(len(images), 1)
+        self.assertFalse(dropped)
         unrelated = copy.deepcopy(hit)
         unrelated["parse_run_id"] = "another-parse-run"
-        self.assertEqual(self.service._source_images([unrelated]), [])
         original = copy.deepcopy(hit)
         original["elements"][0]["payload"]["asset_id"] = self.document["source_uri"].rsplit("/", 1)[-1]
-        self.assertEqual(self.service._source_images([original]), [])
+        for invalid in (unrelated, original):
+            images, dropped = self.service._source_images([invalid, copy.deepcopy(invalid)])
+            self.assertEqual(images, [])
+            self.assertEqual(dropped, {"asset_missing": 1})
 
     def test_missing_or_unsupported_images_are_not_advertised_as_displayable(self):
         result = self.search()
         image = result["images"][0]
         path = self.service.asset_path(self.service.store.asset(image["asset_id"]))
-        with patch.object(self.service, "asset_path", return_value=path.with_name("does-not-exist.png")):
-            self.assertEqual(self.service._source_images(result["results"]), [])
+        with patch.object(self.service.store.files, "local_path", return_value=path.with_name("does-not-exist.png")):
+            missing = self.search()
+        self.assertEqual(missing["images"], [])
+        self.assertEqual(missing["image_diagnostics"]["pipeline"]["dropped_at_display"]["asset_missing"], 1)
+        with patch.object(self.service.store.files, "size", side_effect=AssetStorageUnavailable("storage unavailable")):
+            unavailable = self.search()["image_diagnostics"]
+        self.assertEqual(unavailable["primary_code"], "IMAGES_DROPPED_AT_DISPLAY")
+        self.assertEqual(unavailable["pipeline"]["dropped_at_display"]["asset_unavailable"], 1)
+        self.assertEqual(unavailable["pipeline"]["dropped_at_display"]["asset_missing"], 0)
         with self.service.store.connect() as db:
             db.execute("UPDATE assets SET content_type='image/x-emf' WHERE id=?", (image["asset_id"],))
-        self.assertEqual(self.search()["images"], [])
+        result = self.search()
+        self.assertEqual(result["images"], [])
+        diagnostics = result["image_diagnostics"]
+        self.assertEqual(diagnostics["primary_code"], "IMAGES_DROPPED_AT_DISPLAY")
+        self.assertEqual(diagnostics["pipeline"]["dropped_at_display"]["unsupported_display_format"], 1)
+        self.assertIn("格式暂不支持展示", diagnostics["summary"])
 
     def test_generation_failure_keeps_images_available(self):
         with patch("rag_service.service.httpx.post", side_effect=lambda *args, **kwargs: self.reply(503)), patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):

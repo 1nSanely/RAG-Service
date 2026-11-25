@@ -2,19 +2,32 @@ name: rag-docker
 
 services:
   rag:
+    image: "${COMPOSE_PROJECT_NAME:-rag-docker}-rag"
     build:
       context: .
       args:
         PYTHON_IMAGE: "${RAG_PYTHON_IMAGE:-python:3.11-slim-bookworm}"
     init: true
-    env_file:
+    env_file: &rag-env-files
       - path: "${RAG_DOCKER_ENV_FILE:-.env.docker}"
         required: false
-    environment:
+      - "${RAG_STORAGE_ENV_FILE:-./data/storage.env}"
+    environment: &rag-env
       RAG_HOST: 0.0.0.0
       RAG_PORT: "8000"
       RAG_DATA_DIR: /data
       RAG_SOFFICE_PATH: /usr/bin/soffice
+      RAG_ASSET_BACKEND: minio
+      RAG_MINIO_ENDPOINT: minio:9000
+      RAG_MINIO_SECURE: "false"
+      RAG_VECTOR_BACKEND: "${RAG_DOCKER_VECTOR_BACKEND:-milvus}"
+      RAG_MILVUS_URL: http://milvus:19530
+      RAG_EMBEDDED_WORKER: "false"
+    depends_on:
+      minio:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${RAG_DOCKER_PORT:-18000}:8000"
     volumes:
@@ -31,11 +44,90 @@ services:
         - >-
           import json, urllib.request;
           result = json.load(urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3));
-          assert result['status'] == 'ok' and result['worker_alive']
+          assert result['status'] == 'ok'
       interval: 10s
       timeout: 5s
       start_period: 20s
       retries: 4
 
+  rag-worker:
+    image: "${COMPOSE_PROJECT_NAME:-rag-docker}-rag"
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    scale: ${RAG_WORKER_COUNT:-2}
+    command: [python, -m, rag_service.worker]
+    env_file: *rag-env-files
+    environment: *rag-env
+    volumes:
+      - rag-data:/data
+    depends_on:
+      rag:
+        condition: service_healthy
+
+  minio:
+    build:
+      context: .
+      dockerfile: Dockerfile.minio
+    env_file:
+      - "${RAG_STORAGE_ENV_FILE:-./data/storage.env}"
+    environment:
+      MINIO_UPDATE: "off"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9000/minio/health/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    command: etcd --advertise-client-urls=http://etcd:2379 --listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+    volumes:
+      - etcd-data:/etcd
+    healthcheck:
+      test: [CMD, etcdctl, endpoint, health]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  milvus:
+    image: milvusdb/milvus:v2.6.11
+    init: true
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        export MINIO_ACCESS_KEY_ID="$${MINIO_ROOT_USER}"
+        export MINIO_SECRET_ACCESS_KEY="$${MINIO_ROOT_PASSWORD}"
+        exec milvus run standalone
+    env_file:
+      - "${RAG_STORAGE_ENV_FILE:-./data/storage.env}"
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_BUCKET_NAME: rag-vectors
+    depends_on:
+      minio:
+        condition: service_healthy
+      etcd:
+        condition: service_healthy
+    volumes:
+      - milvus-data:/var/lib/milvus
+    healthcheck:
+      test: [CMD, curl, -fsS, 'http://localhost:9091/healthz']
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 15
+
 volumes:
   rag-data:
+  minio-data:
+  etcd-data:
+  milvus-data:

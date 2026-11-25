@@ -23,6 +23,13 @@ from rag_service.service import RAGService
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=")
 
 
+def verification_reply(*, status="supported", answer=None, image_requested=False, matched_images=()):
+    content = json.dumps({"status": status, "answer": answer, "image_requested": image_requested,
+                          "matched_images": matched_images})
+    return httpx.Response(200, request=httpx.Request("POST", "https://example.com/chat/completions"),
+                          json={"choices": [{"message": {"content": content}}]})
+
+
 def word_bytes(text="冷却水温保持在二十至二十五摄氏度。", image=False, merged=False):
     document = Document()
     document.add_heading("设备手册", 1)
@@ -238,7 +245,8 @@ class ServiceTests(unittest.TestCase):
         path = self.root / "pending.docx"
         path.write_bytes(word_bytes())
         task = service.submit(path, "pending.docx", "default", None)
-        self.assertIsNotNone(service.store.claim_next())
+        with service.store.claim_next() as run:
+            self.assertIsNotNone(run)
         with TestClient(create_app(separate)) as client:
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
@@ -247,6 +255,25 @@ class ServiceTests(unittest.TestCase):
                     break
                 time.sleep(.02)
             self.assertEqual(status["status"], "indexed", status)
+
+    def test_workers_skip_live_claims_and_reclaim_abandoned_runs(self):
+        settings = replace(self.settings, data_dir=self.root / "claims", embedded_worker=False)
+        first_worker, second_worker = RAGService(settings), RAGService(settings)
+        for title in ("first run", "second run"):
+            path = self.root / (title + ".docx")
+            path.write_bytes(word_bytes(title))
+            first_worker.submit(path, path.name, "default", None)
+        with first_worker.store.claim_next() as first:
+            with second_worker.store.claim_next() as second:
+                self.assertNotEqual(first["id"], second["id"])
+                self.assertIsNotNone(first["started_at"])
+                second_worker.store.recover()
+                self.assertEqual(first_worker.store.get_run(first["id"])["status"], "processing")
+                with first_worker.store.claim_next() as idle:
+                    self.assertIsNone(idle)
+            with first_worker.store.claim_next() as recovered:
+                self.assertEqual(second["id"], recovered["id"])
+                self.assertGreater(recovered["started_at"], second["started_at"])
 
     def test_auth_and_upload_size_limit(self):
         settings = replace(self.settings, data_dir=self.root / "auth", api_key="test-secret", max_upload_mb=1)
@@ -264,10 +291,11 @@ class ServiceTests(unittest.TestCase):
         self.client.__enter__()
         response = httpx.Response(200, request=httpx.Request("POST", "https://example.com/chat/completions"),
                                   json={"choices": [{"message": {"content": "冷却水温为二十至二十五摄氏度。[1]"}}]})
-        with patch("rag_service.service.httpx.post", return_value=response) as post:
+        with patch("rag_service.service.httpx.post", side_effect=[response, verification_reply()]) as post:
             result = self.search(mode="answer")
             self.assertEqual(result["citations"][0]["number"], 1)
             self.assertTrue(result["citations"][0]["source_spans"])
+            self.assertEqual(result["verification"]["status"], "supported")
             sent = post.call_args.kwargs["json"]["messages"][1]["content"]
             self.assertIn("sources", json.loads(sent[0]["text"]))
 
@@ -285,6 +313,7 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn('class="sidebar-bottom"', response.text)
         self.assertIn("使用指南", response.text)
         self.assertIn("/static/workbench.js", response.text)
+        self.assertRegex(response.text, r'<input[^>]+id="document-file"[^>]+\bmultiple(?=[ >])')
         self.assertEqual(self.client.get("/").url.path, "/docs")
         reference = self.client.get("/api-docs")
         self.assertEqual(reference.status_code, 200)
