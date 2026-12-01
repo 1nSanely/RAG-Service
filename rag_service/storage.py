@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import unicodedata
 import uuid
+from collections.abc import Iterable
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import count
@@ -16,6 +17,7 @@ from .image_diagnostics import image_diagnostic, restore_image_provenance, updat
 from .models import Chunk
 from .process_lock import ProcessLock
 from .retrieval import INDEX_VERSION, bm25_query, index_text
+from .search_cache import RunSearchCache
 from .vector_index import MilvusIndex, VectorIndexUnavailable
 
 
@@ -72,7 +74,10 @@ class Store:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.files = AssetStorage(self.data_dir, settings)
         self.path = self.data_dir / "rag.sqlite3"
-        with self.connect() as db:
+        cache_settings = settings or Settings()
+        self.run_search_cache = RunSearchCache(cache_settings.snapshot_cache_max_runs,
+                                               cache_settings.snapshot_cache_max_mb * 1024 * 1024)
+        with ProcessLock(self.data_dir / ".schema.lock").held(timeout=60), self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS users (
@@ -93,7 +98,7 @@ class Store:
                 CREATE TABLE IF NOT EXISTS conversation_turns (
                     id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
                     request TEXT NOT NULL, status TEXT NOT NULL, result TEXT, error TEXT,
-                    elapsed_seconds REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+                    elapsed_seconds REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL, instance_id TEXT
                 );
                 CREATE INDEX IF NOT EXISTS conversation_turns_by_conversation ON conversation_turns(conversation_id, created_at);
                 CREATE TABLE IF NOT EXISTS knowledge_bases (
@@ -143,6 +148,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
                 CREATE INDEX IF NOT EXISTS chunks_run ON chunks(parse_run_id);
                 CREATE INDEX IF NOT EXISTS documents_knowledge_base ON documents(knowledge_base_id);
+                CREATE INDEX IF NOT EXISTS documents_active_run ON documents(active_run_id,knowledge_base_id);
                 CREATE TABLE IF NOT EXISTS image_diagnostics (
                     id TEXT PRIMARY KEY,
                     knowledge_base_id TEXT NOT NULL,
@@ -181,6 +187,12 @@ class Store:
                 END;
             """)
             db.execute("BEGIN IMMEDIATE")
+            if not any(row["name"] == "instance_id" for row in db.execute("PRAGMA table_info(conversation_turns)")):
+                db.execute("ALTER TABLE conversation_turns ADD COLUMN instance_id TEXT")
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS pending_turns_by_instance
+                ON conversation_turns(instance_id) WHERE status='pending'
+            """)
             for table in ("knowledge_bases", "documents"):
                 if not any(row["name"] == "owner_id" for row in db.execute(f"PRAGMA table_info({table})")):
                     db.execute(f"ALTER TABLE {table} ADD COLUMN owner_id TEXT REFERENCES users(id)")
@@ -386,7 +398,43 @@ class Store:
             db.executemany("UPDATE directory_sources SET missing_at=? WHERE document_id=?", updates)
         return missing
 
-    def recover(self) -> None:
+    def startup_lock(self):
+        return ProcessLock(self.data_dir / ".init.lock").held(timeout=600)
+
+    def runtime_lock(self, kind: str, identifier: str) -> ProcessLock:
+        directory = self.data_dir / "runtime" / kind
+        directory.mkdir(parents=True, exist_ok=True)
+        return ProcessLock(directory / f"{identifier}.lock")
+
+    def recover_pending_turns(self, *, legacy_lock_held: bool = False) -> None:
+        with self.connect() as db:
+            owners = [row[0] for row in db.execute(
+                "SELECT DISTINCT instance_id FROM conversation_turns WHERE status='pending'"
+            )]
+        if not owners:
+            return
+        interrupted = []
+        for owner in owners:
+            if owner is not None:
+                lock = self.runtime_lock("api", owner)
+                if lock.try_acquire():
+                    interrupted.append(owner)
+                    lock.release()
+        # A pre-upgrade API holds this lock while its unowned turns are running.
+        legacy = ProcessLock(self.data_dir / ".service.lock")
+        recover_unowned = None in owners and (legacy_lock_held or legacy.try_acquire())
+        try:
+            if interrupted or recover_unowned:
+                with self.connect() as db:
+                    db.execute("""
+                        UPDATE conversation_turns SET status='failed',error='服务重启中断了本次检索，可以重试。'
+                        WHERE status='pending' AND ((? AND instance_id IS NULL)
+                            OR instance_id IN (SELECT value FROM json_each(?)))
+                    """, (recover_unowned, json_text(interrupted)))
+        finally:
+            legacy.release()
+
+    def recover(self, *, legacy_lock_held: bool = False) -> dict | None:
         with self.connect() as db:
             if self.files.backend == "local" and db.execute(
                 "SELECT 1 FROM assets WHERE backend='minio' LIMIT 1"
@@ -400,37 +448,86 @@ class Store:
             lock = self._original_lock(asset_id)
             if lock.try_acquire():
                 self._finish_original(lock)
-        with self.connect() as db:
-            db.execute("""
-                UPDATE conversation_turns SET status='failed',error='服务重启中断了本次检索，可以重试。'
-                WHERE status='pending'
-            """)
-        # Called only after the service owns the data-directory process lock.
+        self.recover_pending_turns(legacy_lock_held=legacy_lock_held)
         self.backfill_image_diagnostics()
         self.ensure_search_index()
         if self.vectors:
-            self.sync_vectors()
+            report = self.sync_vectors()
             self.cleanup_image_vectors()
+            return report
+        return None
 
-    def sync_vectors(self) -> None:
+    def sync_vectors(self) -> dict:
+        report = {"rebuilt_runs": 0, "unchanged_runs": 0, "busy_runs": 0}
+        if self.vectors is None:
+            return report
         collections = self.vectors.collections()
         with self.connect() as db:
             active = db.execute("""
-                SELECT r.id,s.collection FROM documents d JOIN runs r ON r.id=d.active_run_id
-                LEFT JOIN vector_sync s ON s.parse_run_id=r.id WHERE r.status='indexed'
+                SELECT r.id,s.collection,c.embedding_fingerprint,json_array_length(c.vector) AS dimension
+                FROM documents d JOIN runs r ON r.id=d.active_run_id
+                JOIN chunks c ON c.id=(SELECT id FROM chunks WHERE parse_run_id=r.id LIMIT 1)
+                LEFT JOIN vector_sync s ON s.parse_run_id=r.id WHERE r.status='indexed' ORDER BY r.id
             """).fetchall()
         for run in active:
-            if run["collection"] in collections:
+            target = self.vectors.collection(run["embedding_fingerprint"], run["dimension"])
+            if run["collection"] == target and target in collections:
+                report["unchanged_runs"] += 1
                 continue
+            lock = self._run_processing_lock(run["id"])
+            if not lock.try_acquire():
+                report["busy_runs"] += 1
+                continue
+            try:
+                if self._sync_run_vectors(run["id"]):
+                    report["rebuilt_runs"] += 1
+            finally:
+                lock.release()
+        if report["busy_runs"]:
+            logger.warning("Milvus vector synchronization deferred for %d busy runs", report["busy_runs"])
+        return report
+
+    def _sync_run_vectors(self, run_id: str) -> bool:
+        with self.connect() as db:
+            rows = db.execute("""
+                SELECT c.id,c.element_type,c.vector,c.embedding_fingerprint FROM chunks c
+                JOIN documents d ON d.active_run_id=c.parse_run_id
+                WHERE c.parse_run_id=? ORDER BY c.id
+            """, (run_id,)).fetchall()
+        if not rows:
+            return False
+        fingerprint = rows[0]["embedding_fingerprint"]
+        if any(row["embedding_fingerprint"] != fingerprint for row in rows):
+            raise ValueError("同一解析批次包含不同的 Embedding 配置")
+        entries = [(row["id"], row["element_type"], json.loads(row["vector"])) for row in rows]
+        collection = self.vectors.upsert(run_id, fingerprint, entries)
+        visible = self.vectors.count_run(collection, run_id)
+        if visible > len(entries):
+            # A previous, unpublished copy may contain images replaced in SQLite.
+            self.vectors.delete_collection_runs(collection, [run_id])
+            self.vectors.upsert(run_id, fingerprint, entries)
+            visible = self.vectors.count_run(collection, run_id)
+        if visible != len(entries):
+            raise VectorIndexUnavailable("Milvus 重建后的分块未全部可见，保留原检索集合")
+        with self.connect() as db:
+            # A newer document version may have been published while copying.
+            return bool(db.execute("""
+                INSERT OR REPLACE INTO vector_sync(parse_run_id,collection)
+                SELECT ?,? WHERE EXISTS (SELECT 1 FROM documents WHERE active_run_id=?)
+            """, (run_id, collection, run_id)).rowcount)
+
+    def drop_unused_vector_collections(self) -> int:
+        with self.connect() as db:
+            retained = {row[0] for row in db.execute("""
+                SELECT s.collection FROM vector_sync s JOIN documents d ON d.active_run_id=s.parse_run_id
+                UNION SELECT collection FROM image_vector_cleanup
+            """)}
+        unused = self.vectors.collections() - retained
+        for collection in sorted(unused):
+            self.vectors.drop_collection(collection)
             with self.connect() as db:
-                rows = db.execute("""
-                    SELECT id,element_type,vector,embedding_fingerprint FROM chunks WHERE parse_run_id=? ORDER BY id
-                """, (run["id"],)).fetchall()
-            if rows:
-                entries = [(row["id"], row["element_type"], json.loads(row["vector"])) for row in rows]
-                collection = self.vectors.upsert(run["id"], rows[0]["embedding_fingerprint"], entries)
-                with self.connect() as db:
-                    db.execute("INSERT OR REPLACE INTO vector_sync VALUES (?,?)", (run["id"], collection))
+                db.execute("DELETE FROM vector_sync WHERE collection=?", (collection,))
+        return len(unused)
 
     @staticmethod
     def _index_chunk(db, chunk_id: str, text: str) -> None:
@@ -549,20 +646,25 @@ class Store:
 
     @contextmanager
     def worker_slot(self):
-        directory = self.data_dir / "runtime" / "workers"
-        directory.mkdir(parents=True, exist_ok=True)
-        for slot in count(1):
-            lock = ProcessLock(directory / f"{slot}.lock")
-            if lock.try_acquire():
-                break
+        with self.startup_lock():
+            for slot in count(1):
+                lock = self.runtime_lock("workers", str(slot))
+                if lock.try_acquire():
+                    break
         try:
             yield
         finally:
             lock.release()
 
     def active_workers(self) -> int:
+        return self._locked_processes("workers")
+
+    def active_apis(self) -> int:
+        return self._locked_processes("api")
+
+    def _locked_processes(self, kind: str) -> int:
         total = 0
-        for path in (self.data_dir / "runtime" / "workers").glob("*.lock"):
+        for path in (self.data_dir / "runtime" / kind).glob("*.lock"):
             lock = ProcessLock(path)
             if lock.try_acquire():
                 lock.release()
@@ -581,6 +683,30 @@ class Store:
             WHERE r.id=?
         """, (run_id,)).fetchone()
         return dict(row) if row else None
+
+    def active_indexed_runs(self, parse_run_ids: Iterable[str],
+                            db: sqlite3.Connection | None = None) -> dict[str, str]:
+        if db is None:
+            with self.connect() as connection:
+                return self.active_indexed_runs(parse_run_ids, connection)
+        # A retry replaces this path in the publication transaction. For legacy
+        # runs without an export, fall back to the timestamp stored past the snapshot.
+        return {row[0]: row[1] for row in db.execute("""
+            SELECT r.id,COALESCE(a.path,r.updated_at)
+            FROM runs r JOIN versions v ON v.id=r.version_id JOIN documents d ON d.id=v.document_id
+            LEFT JOIN assets a ON a.id=r.id||'_json' AND a.parse_run_id=r.id
+            WHERE r.id IN (SELECT value FROM json_each(?)) AND d.active_run_id=r.id AND r.status='indexed'
+        """, (json_text(list(parse_run_ids)),))}
+
+    @staticmethod
+    def search_chunk_ids(chunk_ids: list[str], db: sqlite3.Connection) -> set[str]:
+        return {row[0] for row in db.execute("SELECT id FROM chunks WHERE id IN (SELECT value FROM json_each(?))",
+                                            (json_text(chunk_ids),))}
+
+    @staticmethod
+    def read_search_snapshot(run_id: str, db: sqlite3.Connection) -> str | None:
+        row = db.execute("SELECT snapshot FROM runs WHERE id=?", (run_id,)).fetchone()
+        return row[0] if row else None
 
     def find_run(self, document_id: str, task_id: str | None = None, version: int | None = None) -> dict | None:
         with self.connect() as db:
@@ -661,6 +787,7 @@ class Store:
         if self.vectors:
             entries = [(chunk.id, types[chunk.element_ids[0]], vector) for chunk, vector in pairs]
             collection = self.vectors.upsert(run["id"], fingerprint, entries)
+        invalidated = [run["id"]]
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("DELETE FROM chunks WHERE parse_run_id=?", (run["id"],))
@@ -697,6 +824,9 @@ class Store:
                 db.execute("UPDATE documents SET active_run_id=? WHERE id=?", (run["id"], run["document_id"]))
                 for chunk in chunks:
                     self._index_chunk(db, chunk.id, chunk.search_text)
+                if active is not None:
+                    invalidated.append(active["id"])
+        self.run_search_cache.invalidate(invalidated)
 
     @staticmethod
     def _write_image_diagnostics(db, run: dict, elements: list[dict]) -> None:
@@ -758,6 +888,7 @@ class Store:
                     self._restore_image_diagnostics(db, run, snapshot)
                     db.execute("UPDATE runs SET snapshot=? WHERE id=?", (json_text(snapshot), run_id))
                 self._write_image_diagnostics(db, run, snapshot["elements"])
+        self.run_search_cache.invalidate(run_ids)
 
     def summarize_run_images(self, parse_run_ids: list[str], db: sqlite3.Connection | None = None) -> list[dict]:
         if not parse_run_ids:
@@ -809,10 +940,20 @@ class Store:
         if self.vectors is None:
             return
         try:
+            if run_id is None:
+                with self.connect() as db:
+                    pending = [row[0] for row in db.execute("SELECT DISTINCT parse_run_id FROM image_vector_cleanup")]
+                for pending_run in pending:
+                    lock = self._run_processing_lock(pending_run)
+                    if lock.try_acquire():
+                        try:
+                            self.cleanup_image_vectors(pending_run)
+                        finally:
+                            lock.release()
+                return
             with self.connect() as db:
-                rows = db.execute("SELECT chunk_id,collection FROM image_vector_cleanup" + (
-                    " WHERE parse_run_id=?" if run_id else ""
-                ), (run_id,) if run_id else ()).fetchall()
+                rows = db.execute("SELECT chunk_id,collection FROM image_vector_cleanup WHERE parse_run_id=?",
+                                  (run_id,)).fetchall()
             if not rows:
                 return
             groups: dict[str, list[str]] = {}
@@ -846,7 +987,7 @@ class Store:
                     raise DocumentConflict("文档的嵌入模型与当前配置不同，请按当前配置重新入库")
                 if self.vectors:
                     index = db.execute("SELECT collection FROM vector_sync WHERE parse_run_id=?", (run_id,)).fetchone()
-                    if index is None or (pairs and index[0] != self.vectors.collection(fingerprint, len(pairs[0][1]))):
+                    if index is None or (pairs and not self.vectors.matches_collection(index[0], fingerprint, len(pairs[0][1]))):
                         raise DocumentConflict("文档的 Milvus 向量集合尚未同步或维度不一致")
                     collection = index[0]
                     # Hide new vector IDs until the SQLite publication commits.
@@ -854,7 +995,8 @@ class Store:
                                    ((chunk_id, run_id, collection) for chunk_id in new_ids))
         try:
             if collection and pairs:
-                self.vectors.upsert(run_id, fingerprint, [(chunk.id, "image", vector) for chunk, vector in pairs])
+                self.vectors.upsert(run_id, fingerprint, [(chunk.id, "image", vector) for chunk, vector in pairs],
+                                    target_collection=collection)
             with self.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
                 self._check_image_retry_run(db, run)
@@ -877,6 +1019,7 @@ class Store:
                     db.executemany("DELETE FROM image_vector_cleanup WHERE chunk_id=?", ((item,) for item in new_ids))
                     db.executemany("INSERT INTO image_vector_cleanup VALUES (?,?,?)",
                                    ((chunk_id, run_id, collection) for chunk_id in old_ids))
+            self.run_search_cache.invalidate((run_id,))
         finally:
             if collection:
                 self.cleanup_image_vectors(run_id)
@@ -894,10 +1037,10 @@ class Store:
         return " AND ".join(filters), parameters
 
     def candidates(self, kb: str, document_ids: list[str], types: list[str], db=None, *,
-                   chunk_ids: list[str] | None = None) -> list[dict]:
+                   chunk_ids: list[str] | None = None, parse_run_ids: list[str] | None = None) -> list[dict]:
         if db is None:
             with self.connect() as connection:
-                return self.candidates(kb, document_ids, types, connection, chunk_ids=chunk_ids)
+                return self.candidates(kb, document_ids, types, connection, chunk_ids=chunk_ids, parse_run_ids=parse_run_ids)
         self.require_knowledge_base(kb, db)
         filters, parameters = self._search_filters(kb, document_ids, types)
         fields = "c.*"
@@ -907,6 +1050,9 @@ class Store:
             fields = "c.id,c.parse_run_id,c.element_type,c.payload"
             filters += " AND c.id IN (" + ",".join("?" for _ in chunk_ids) + ")"
             parameters.extend(chunk_ids)
+        if parse_run_ids is not None:
+            filters += " AND c.parse_run_id IN (SELECT value FROM json_each(?))"
+            parameters.append(json_text(parse_run_ids))
         rows = db.execute(f"""
             SELECT {fields},d.id AS document_id,a.filename,v.source_asset_id
             FROM documents d JOIN runs r ON r.id=d.active_run_id
@@ -914,6 +1060,21 @@ class Store:
             JOIN chunks c ON c.parse_run_id=r.id
             WHERE """ + filters, parameters).fetchall()
         return [dict(row) for row in rows]
+
+    def small_vector_scope(self, kb: str, document_ids: list[str], types: list[str], parse_run_ids: list[str],
+                           max_chunks: int) -> list[dict] | None:
+        filters, parameters = self._search_filters(kb, document_ids, types)
+        with self.connect() as db:
+            db.execute("BEGIN")
+            size = db.execute("""
+                SELECT COUNT(*) FROM (
+                    SELECT 1 FROM documents d JOIN runs r ON r.id=d.active_run_id JOIN chunks c ON c.parse_run_id=r.id
+                    WHERE """ + filters + """ AND c.parse_run_id IN (SELECT value FROM json_each(?)) LIMIT ?
+                )
+            """, (*parameters, json_text(parse_run_ids), max_chunks + 1)).fetchone()[0]
+            if size > max_chunks:
+                return None
+            return self.candidates(kb, document_ids, types, db, parse_run_ids=parse_run_ids)
 
     def vector_scope(self, kb: str, document_ids: list[str], types: list[str], db) -> list[dict]:
         filters, parameters = self._search_filters(kb, document_ids, types)
@@ -1086,9 +1247,16 @@ class Store:
         return target
 
     def _cleanup_job(self, job: dict) -> bool:
+        lock = None
         try:
             # Validate the entire job before deleting any directory, including on Windows.
             targets = [(item, self._managed_directory(item)) for item in json.loads(job["directories"])]
+            lock = self.runtime_lock("cleanup", job["id"])
+            if not lock.try_acquire():
+                return False
+            with self.connect() as db:
+                if not db.execute("SELECT 1 FROM cleanup_jobs WHERE id=?", (job["id"],)).fetchone():
+                    return True
             if job.get("milvus"):
                 if self.vectors is None:
                     raise VectorIndexUnavailable("向量清理需要 Milvus 配置")
@@ -1105,6 +1273,9 @@ class Store:
         except (OSError, ValueError):
             logger.exception("Document asset cleanup pending: %s", job["id"])
             return False
+        finally:
+            if lock:
+                lock.release()
 
     def _schedule_cleanup(self, db, kb: str, directories: list[str], version_query: str, scope_id: str) -> dict:
         uploaded = db.execute(f"""
@@ -1152,6 +1323,7 @@ class Store:
             db.execute(f"DELETE FROM runs WHERE version_id IN ({version_query})", (document_id,))
             db.execute("DELETE FROM versions WHERE document_id=?", (document_id,))
             db.execute("DELETE FROM documents WHERE id=?", (document_id,))
+        self.run_search_cache.invalidate(row["id"] for row in runs)
         complete = self._cleanup_job(job)
         return {"document_id": document_id, "knowledge_base_id": kb, "status": "deleted",
                 "deleted_versions": version_count, "deleted_parse_runs": len(runs),
@@ -1188,6 +1360,7 @@ class Store:
             db.execute("DELETE FROM versions WHERE document_id IN (SELECT id FROM documents WHERE knowledge_base_id=?)", (kb,))
             db.execute("DELETE FROM documents WHERE knowledge_base_id=?", (kb,))
             db.execute("DELETE FROM knowledge_bases WHERE id=?", (kb,))
+        self.run_search_cache.invalidate(runs)
         # The persistent cleanup job survives interruption after the database commit.
         complete = self._cleanup_job(job)
         return {"id": kb, "status": "deleted", "deleted_documents": len(documents), "cleanup_pending": not complete}

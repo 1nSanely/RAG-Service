@@ -291,12 +291,12 @@ class ServiceTests(unittest.TestCase):
         self.client.__enter__()
         response = httpx.Response(200, request=httpx.Request("POST", "https://example.com/chat/completions"),
                                   json={"choices": [{"message": {"content": "冷却水温为二十至二十五摄氏度。[1]"}}]})
-        with patch("rag_service.service.httpx.post", side_effect=[response, verification_reply()]) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=[response, verification_reply()]) as post:
             result = self.search(mode="answer")
             self.assertEqual(result["citations"][0]["number"], 1)
             self.assertTrue(result["citations"][0]["source_spans"])
             self.assertEqual(result["verification"]["status"], "supported")
-            sent = post.call_args.kwargs["json"]["messages"][1]["content"]
+            sent = json.loads(post.call_args.kwargs["content"])["messages"][1]["content"]
             self.assertIn("sources", json.loads(sent[0]["text"]))
 
     def test_second_process_cannot_recover_active_worker(self):

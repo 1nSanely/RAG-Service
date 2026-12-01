@@ -35,7 +35,11 @@ def shared_resource(record: dict) -> dict:
     return result
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_initialized_app() -> FastAPI:
+    return create_app(initialized=True)
+
+
+def create_app(settings: Settings | None = None, *, initialized: bool = False) -> FastAPI:
     settings = settings or Settings.from_env()
     service = RAGService(settings)
     auth = AccountAuth(settings, service.store)
@@ -53,11 +57,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        service.start()
+        await run_in_threadpool(service.start, initialized=initialized)
         try:
             yield
         finally:
-            await run_in_threadpool(service.close)
+            try:
+                await service.aclose()
+            finally:
+                await run_in_threadpool(service.close)
 
     app = FastAPI(
         title="RAG 知识库服务", version="0.2.0", lifespan=lifespan,
@@ -124,6 +131,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok", "embedding": service.embedder.fingerprint,
             "asset_storage": settings.asset_backend,
             "vector_storage": settings.vector_backend,
+            "api_workers": settings.api_workers,
+            "milvus_index_type": settings.milvus_index_type if service.store.vectors else None,
+            "milvus_consistency_level": settings.milvus_consistency_level if service.store.vectors else None,
             "supported_formats": [extension.lstrip(".") for extension in FORMATS],
             "source_location": "docx_block",
             "source_locations": ["docx_block", "page", "sheet_region", "slide"],
@@ -382,9 +392,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return StreamingResponse(stream(), media_type=asset["content_type"], headers=headers, status_code=status)
 
-    def execute_search(request: SearchRequest):
+    async def execute_search(request: SearchRequest):
         try:
-            return service.search(request)
+            return await service.asearch(request)
         except ConfigurationConflict as exc:
             raise HTTPException(409, str(exc)) from exc
         except GenerationUnavailable as exc:
@@ -404,8 +414,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                               "images 返回可展示的原图。筛选图片或核验识别出找图意图且 images 为空时，"
                               "image_diagnostics.triggered 为 true，返回主诊断码、summary、检索过程计数、命中文档和知识库统计。"
                               "summary 同时写入 warnings。其他情况下 triggered 为 false。"))
-    def search(request: SearchRequest):
-        return execute_search(request)
+    async def search(request: SearchRequest):
+        return await execute_search(request)
 
     if settings.require_login:
         app.include_router(auth.router())
@@ -433,24 +443,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             conversations.delete(principal.user_id, conversation_id)
 
         @router.post("/conversations/{conversation_id}/turns/{turn_id}", tags=["对话"], summary="检索并保存提问与结果")
-        def search_conversation(conversation_id: str, turn_id: str, request: SearchRequest,
-                                principal: Principal = Depends(authorize)):
+        async def search_conversation(conversation_id: str, turn_id: str, request: SearchRequest,
+                                      principal: Principal = Depends(authorize)):
             if not turn_id or len(turn_id) > 80:
                 raise HTTPException(422, "无效的检索记录标识")
-            conversations.begin_turn(principal.user_id, conversation_id, turn_id, request)
+            await run_in_threadpool(conversations.begin_turn, principal.user_id, conversation_id, turn_id, request,
+                                    instance_id=service.instance_id)
             started = time.monotonic()
             try:
-                result = execute_search(request)
+                result = await execute_search(request)
             except HTTPException as exc:
                 error = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
-                conversations.finish_turn(conversation_id, turn_id, time.monotonic() - started,
-                                          error=error or "检索失败，请重试。")
+                await run_in_threadpool(conversations.finish_turn, conversation_id, turn_id, time.monotonic() - started,
+                                        error=error or "检索失败，请重试。")
                 raise
             except Exception:
-                conversations.finish_turn(conversation_id, turn_id, time.monotonic() - started,
-                                          error="检索失败，请重试。")
+                await run_in_threadpool(conversations.finish_turn, conversation_id, turn_id, time.monotonic() - started,
+                                        error="检索失败，请重试。")
                 raise
-            conversations.finish_turn(conversation_id, turn_id, time.monotonic() - started, result=result)
+            await run_in_threadpool(conversations.finish_turn, conversation_id, turn_id, time.monotonic() - started,
+                                    result=result)
             return result
 
         @router.delete("/conversations/{conversation_id}/turns/{turn_id}/pending", status_code=204,

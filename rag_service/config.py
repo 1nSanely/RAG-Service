@@ -45,7 +45,17 @@ class Settings:
     vector_backend: str = "sqlite"
     milvus_url: str = ""
     milvus_token: str = ""
+    milvus_index_type: str = "FLAT"
+    milvus_hnsw_m: int = 16
+    milvus_hnsw_ef_construction: int = 200
+    milvus_hnsw_ef: int = 64
+    milvus_consistency_level: str = "Bounded"
     embedded_worker: bool = True
+    api_workers: int = 1
+    http_max_connections: int = 128
+    http_keepalive_connections: int = 32
+    snapshot_cache_max_runs: int = 128
+    snapshot_cache_max_mb: int = 128
 
     @property
     def max_upload_bytes(self) -> int:
@@ -69,6 +79,20 @@ class Settings:
             raise ValueError("RAG_VECTOR_BACKEND must be sqlite or milvus")
         if self.vector_backend == "milvus" and not self.milvus_url.startswith(("http://", "https://")):
             raise ValueError("RAG_MILVUS_URL must be an HTTP or HTTPS URL")
+        if self.milvus_index_type not in {"FLAT", "HNSW"}:
+            raise ValueError("RAG_MILVUS_INDEX_TYPE must be FLAT or HNSW")
+        if not 4 <= self.milvus_hnsw_m <= 64:
+            raise ValueError("RAG_MILVUS_HNSW_M must be between 4 and 64")
+        if not max(8, self.milvus_hnsw_m) <= self.milvus_hnsw_ef_construction <= 512:
+            raise ValueError("RAG_MILVUS_HNSW_EF_CONSTRUCTION must be 8–512 and at least M")
+        if not 1 <= self.milvus_hnsw_ef <= 32768:
+            raise ValueError("RAG_MILVUS_HNSW_EF must be between 1 and 32768")
+        if self.milvus_consistency_level not in {"Strong", "Session", "Bounded", "Eventually"}:
+            raise ValueError("RAG_MILVUS_CONSISTENCY_LEVEL must be Strong, Session, Bounded or Eventually")
+        if self.api_workers < 1:
+            raise ValueError("RAG_API_WORKERS must be positive")
+        if self.embedded_worker and self.api_workers > 1:
+            raise ValueError("RAG_API_WORKERS > 1 requires RAG_EMBEDDED_WORKER=false and a separate ingestion worker")
         if self.embedding_provider not in {"local", "openai-compatible"}:
             raise ValueError("Unknown embedding provider")
         if self.embedding_provider == "openai-compatible" and not self.embedding_api_key:
@@ -87,6 +111,10 @@ class Settings:
             raise ValueError("RAG_RERANK_TIMEOUT_SECONDS must be greater than 0 and at most 10")
         if self.vision_max_images < 1 or self.max_document_pages < 1 or self.max_spreadsheet_cells < 1:
             raise ValueError("Document and image processing limits must be positive")
+        if self.http_max_connections < 1 or self.http_keepalive_connections < 0:
+            raise ValueError("Model HTTP pool connection limits are invalid")
+        if self.snapshot_cache_max_runs < 0 or self.snapshot_cache_max_mb < 0:
+            raise ValueError("Snapshot cache limits cannot be negative")
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -130,5 +158,15 @@ class Settings:
             vector_backend=os.getenv("RAG_VECTOR_BACKEND", "sqlite"),
             milvus_url=os.getenv("RAG_MILVUS_URL", ""),
             milvus_token=os.getenv("RAG_MILVUS_TOKEN", ""),
+            milvus_index_type=os.getenv("RAG_MILVUS_INDEX_TYPE", "FLAT").strip().upper(),
+            milvus_hnsw_m=int(os.getenv("RAG_MILVUS_HNSW_M", "16")),
+            milvus_hnsw_ef_construction=int(os.getenv("RAG_MILVUS_HNSW_EF_CONSTRUCTION", "200")),
+            milvus_hnsw_ef=int(os.getenv("RAG_MILVUS_HNSW_EF", "64")),
+            milvus_consistency_level=os.getenv("RAG_MILVUS_CONSISTENCY_LEVEL", "Bounded").strip().title(),
             embedded_worker=os.getenv("RAG_EMBEDDED_WORKER", "true").strip().lower() not in {"0", "false", "no", "off"},
+            api_workers=int(os.getenv("RAG_API_WORKERS", "1")),
+            http_max_connections=int(os.getenv("RAG_HTTP_MAX_CONNECTIONS", "128")),
+            http_keepalive_connections=int(os.getenv("RAG_HTTP_KEEPALIVE_CONNECTIONS", "32")),
+            snapshot_cache_max_runs=int(os.getenv("RAG_SNAPSHOT_CACHE_MAX_RUNS", "128")),
+            snapshot_cache_max_mb=int(os.getenv("RAG_SNAPSHOT_CACHE_MAX_MB", "128")),
         )

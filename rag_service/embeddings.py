@@ -1,12 +1,13 @@
 import hashlib
 import math
 import re
+import threading
 from collections import Counter
 
 import httpx
 
 from .config import Settings
-from .model_gateway import invalid_response, request_model
+from .model_gateway import arequest_model, invalid_response, request_model
 
 
 def terms(text: str) -> list[str]:
@@ -28,6 +29,10 @@ def normalize(vector: list[float]) -> list[float]:
 class Embedder:
     def __init__(self, settings: Settings):
         self.settings = settings
+        self._client: httpx.Client | None = None
+        self._client_lock = threading.Lock()
+        self.url = settings.embedding_base_url.rstrip("/") + "/embeddings"
+        self.headers = {"Authorization": f"Bearer {settings.embedding_api_key}"}
         if settings.embedding_provider == "local":
             self.fingerprint = f"local-hash-v1:{settings.embedding_dimensions}"
         else:
@@ -39,25 +44,58 @@ class Embedder:
     def embed(self, texts: list[str], *, request_budget: float = 60) -> list[list[float]]:
         if self.settings.embedding_provider == "local":
             return [self._local(text) for text in texts]
+        if not texts:
+            return []
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(timeout=60)
+            client = self._client
         output = []
-        with httpx.Client(timeout=60) as client:
-            for offset in range(0, len(texts), self.settings.embedding_batch_size):
-                batch = texts[offset:offset + self.settings.embedding_batch_size]
-                body = {"model": self.settings.embedding_model, "input": batch, "encoding_format": "float"}
-                if self.settings.embedding_output_dimensions:
-                    body["dimensions"] = self.settings.embedding_output_dimensions
-                response = request_model(lambda timeout: client.post(
-                    self.settings.embedding_base_url.rstrip("/") + "/embeddings",
-                    headers={"Authorization": f"Bearer {self.settings.embedding_api_key}"},
-                    json=body, timeout=timeout,
-                ), stage="embedding", model=self.settings.embedding_model, budget_seconds=request_budget)
-                try:
-                    data = sorted(response.json()["data"], key=lambda item: item["index"])
-                    if [item["index"] for item in data] != list(range(len(batch))):
-                        raise ValueError("Embedding 返回数量或序号不匹配")
-                    output.extend(normalize(item["embedding"]) for item in data)
-                except (KeyError, IndexError, TypeError, ValueError):
-                    raise invalid_response("embedding", "invalid_vectors") from None
+        for body in self._batches(texts):
+            response = request_model(lambda timeout: client.post(self.url, headers=self.headers, json=body, timeout=timeout),
+                                     stage="embedding", model=self.settings.embedding_model, budget_seconds=request_budget)
+            output.extend(self._decode_batch(response, len(body["input"])))
+        return self._validate_dimensions(output)
+
+    async def aembed(self, client: httpx.AsyncClient | None, texts: list[str], *,
+                     request_budget: float = 60) -> list[list[float]]:
+        if self.settings.embedding_provider == "local":
+            return [self._local(text) for text in texts]
+        if client is None:
+            raise ValueError("Remote embedding requires an HTTP client")
+        output = []
+        for body in self._batches(texts):
+            response = await arequest_model(lambda timeout: client.post(self.url, headers=self.headers, json=body, timeout=timeout),
+                                            stage="embedding", model=self.settings.embedding_model, budget_seconds=request_budget)
+            output.extend(self._decode_batch(response, len(body["input"])))
+        return self._validate_dimensions(output)
+
+    def close(self) -> None:
+        with self._client_lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None
+
+    def _batches(self, texts: list[str]):
+        size = self.settings.embedding_batch_size
+        for offset in range(0, len(texts), size):
+            body = {"model": self.settings.embedding_model, "input": texts[offset:offset + size], "encoding_format": "float"}
+            if self.settings.embedding_output_dimensions:
+                body["dimensions"] = self.settings.embedding_output_dimensions
+            yield body
+
+    @staticmethod
+    def _decode_batch(response: httpx.Response, count: int) -> list[list[float]]:
+        try:
+            data = sorted(response.json()["data"], key=lambda item: item["index"])
+            if [item["index"] for item in data] != list(range(count)):
+                raise ValueError("Embedding 返回数量或序号不匹配")
+            return [normalize(item["embedding"]) for item in data]
+        except (KeyError, IndexError, TypeError, ValueError):
+            raise invalid_response("embedding", "invalid_vectors") from None
+
+    @staticmethod
+    def _validate_dimensions(output: list[list[float]]) -> list[list[float]]:
         if output and len({len(vector) for vector in output}) != 1:
             raise ValueError("Embedding 向量维度不一致")
         return output

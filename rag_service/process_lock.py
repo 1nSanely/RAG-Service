@@ -1,5 +1,6 @@
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -9,6 +10,14 @@ class ProcessLock:
     def __init__(self, path: Path):
         self.path = path
         self.file = None
+
+    @contextmanager
+    def held(self, *, timeout: float = 0):
+        self.acquire(timeout=timeout)
+        try:
+            yield
+        finally:
+            self.release()
 
     def acquire(self, *, timeout: float = 0) -> None:
         deadline = time.monotonic() + timeout

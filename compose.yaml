@@ -8,6 +8,9 @@ services:
       args:
         PYTHON_IMAGE: "${RAG_PYTHON_IMAGE:-python:3.11-slim-bookworm}"
     init: true
+    restart: unless-stopped
+    command: [python, -m, rag_service, --initialized]
+    stop_grace_period: 100s
     env_file: &rag-env-files
       - path: "${RAG_DOCKER_ENV_FILE:-.env.docker}"
         required: false
@@ -24,12 +27,10 @@ services:
       RAG_MILVUS_URL: http://milvus:19530
       RAG_EMBEDDED_WORKER: "false"
     depends_on:
-      minio:
-        condition: service_healthy
-      milvus:
-        condition: service_healthy
+      rag-init:
+        condition: service_completed_successfully
     ports:
-      - "127.0.0.1:${RAG_DOCKER_PORT:-18000}:8000"
+      - "${RAG_DOCKER_BIND_HOST:-127.0.0.1}:${RAG_DOCKER_PORT:-18000}:8000"
     volumes:
       - rag-data:/data
       - type: bind
@@ -49,6 +50,21 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 4
+
+  rag-init:
+    image: "${COMPOSE_PROJECT_NAME:-rag-docker}-rag"
+    pull_policy: never
+    command: [python, -m, rag_service.init_service]
+    restart: "no"
+    env_file: *rag-env-files
+    environment: *rag-env
+    volumes:
+      - rag-data:/data
+    depends_on:
+      minio:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
 
   rag-worker:
     image: "${COMPOSE_PROJECT_NAME:-rag-docker}-rag"
@@ -70,6 +86,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.minio
+    restart: unless-stopped
     env_file:
       - "${RAG_STORAGE_ENV_FILE:-./data/storage.env}"
     environment:
@@ -84,6 +101,7 @@ services:
 
   etcd:
     image: quay.io/coreos/etcd:v3.5.18
+    restart: unless-stopped
     command: etcd --advertise-client-urls=http://etcd:2379 --listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
     environment:
       ETCD_AUTO_COMPACTION_MODE: revision
@@ -99,6 +117,7 @@ services:
   milvus:
     image: milvusdb/milvus:v2.6.11
     init: true
+    restart: unless-stopped
     command:
       - /bin/sh
       - -ec

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 from docx import Document
 from fastapi.testclient import TestClient
+from starlette.concurrency import run_in_threadpool
 
 from rag_service.api import create_app
 from rag_service.config import Settings
@@ -114,7 +115,7 @@ class RetrievalTests(unittest.TestCase):
     def test_bm25_does_not_embed_and_survives_embedding_configuration_change(self):
         self.upload("冷却水温保持二十摄氏度。")
         self.restart(replace(self.settings, embedding_dimensions=2048))
-        with patch.object(self.service.embedder, "embed", side_effect=AssertionError("BM25 must not embed")):
+        with patch.object(self.service.embedder, "aembed", side_effect=AssertionError("BM25 must not embed")):
             result = self.search("冷却水温")
             self.assertGreater(result["total"], 0)
             self.assertFalse(result["retrieval"]["embedding_used"])
@@ -219,12 +220,15 @@ class RetrievalTests(unittest.TestCase):
 
     def test_delete_during_embedding_does_not_return_stale_chunks(self):
         first = self.upload("RACEUNIQUE")
-        original = self.service.embedder.embed
-        def delete_then_embed(texts):
-            result = self.client.delete(f"/v1/documents/{first['document_id']}", params={"knowledge_base_id": "default", "confirm": first["document_id"]})
+        original = self.service.embedder.aembed
+        async def delete_then_embed(client, texts, **kwargs):
+            result = await run_in_threadpool(
+                self.client.delete, f"/v1/documents/{first['document_id']}",
+                params={"knowledge_base_id": "default", "confirm": first["document_id"]},
+            )
             self.assertEqual(result.status_code, 200)
-            return original(texts)
-        with patch.object(self.service.embedder, "embed", side_effect=delete_then_embed):
+            return await original(client, texts, **kwargs)
+        with patch.object(self.service.embedder, "aembed", side_effect=delete_then_embed):
             self.assertEqual(self.search("RACEUNIQUE", retrieval_method="hybrid")["total"], 0)
 
     def test_empty_terms_reserved_syntax_and_parameterized_query(self):
@@ -238,7 +242,7 @@ class RetrievalTests(unittest.TestCase):
         self.upload("冷却水温保持二十摄氏度。")
         self.restart(replace(self.settings, chat_model="test-model", chat_api_key="test-key"))
         reply = httpx.Response(200, request=httpx.Request("POST", "https://example.com/chat/completions"), json={"choices": [{"message": {"content": "冷却水温为二十摄氏度。[1]"}}]})
-        with patch.object(self.service.embedder, "embed", side_effect=AssertionError("No embedding")), patch("rag_service.service.httpx.post", side_effect=[reply, verification_reply()]) as generate:
+        with patch.object(self.service.embedder, "aembed", side_effect=AssertionError("No embedding")), patch.object(httpx.AsyncClient, "post", side_effect=[reply, verification_reply()]) as generate:
             result = self.search("冷却水温", mode="answer")
             self.assertEqual(generate.call_count, 2)
             self.assertTrue(result["citations"][0]["source_spans"])
