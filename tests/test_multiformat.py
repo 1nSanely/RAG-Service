@@ -371,7 +371,7 @@ class MultiFormatTests(unittest.TestCase):
             200, request=httpx.Request("POST", "https://example.com/chat/completions"),
             json={"choices": [{"message": {"content": "第一部分是长征精神历史背景。[1]"}}]},
         )
-        with patch("rag_service.service.httpx.post", side_effect=[reply, verification_reply()]) as generate:
+        with patch.object(httpx.AsyncClient, "post", side_effect=[reply, verification_reply()]) as generate:
             response = self.client.post("/v1/search", json={
                 "query": "第一部分的内容是什么", "retrieval_method": "bm25", "mode": "answer", "top_k": 1,
             })
@@ -379,7 +379,7 @@ class MultiFormatTests(unittest.TestCase):
         result = response.json()
         self.assertEqual(result["total"], 1)
         self.assertTrue(result["results"][0]["search_text"].endswith("\n第一部分"))
-        prompt = generate.call_args_list[0].kwargs["json"]["messages"][1]["content"][0]["text"]
+        prompt = json.loads(generate.call_args_list[0].kwargs["content"])["messages"][1]["content"][0]["text"]
         source = json.loads(prompt)["sources"][0]
         self.assertEqual(source["slide_context"], {"slide": 1, "paragraphs": ["第一部分", "长征精神历史背景"]})
         self.assertIn(topic_id, {span["element_id"] for span in result["citations"][0]["source_spans"]})
@@ -422,7 +422,7 @@ class MultiFormatTests(unittest.TestCase):
             self.assertEqual(image["provenance"]["description_status"], "completed")
             sent = post.call_args.kwargs["json"]["messages"][0]["content"][1]
             self.assertTrue(sent["image_url"]["url"].startswith("data:image/jpeg;base64,"))
-        with patch.object(self.client.app.state.service.embedder, "embed", side_effect=AssertionError("BM25 does not embed")):
+        with patch.object(self.client.app.state.service.embedder, "aembed", side_effect=AssertionError("BM25 does not embed")):
             result = self.client.post("/v1/search", json={"query": "压力8bar", "retrieval_method": "bm25", "filters": {"types": ["image"]}}).json()
         self.assertGreater(result["total"], 0)
         self.assertIn("压力 8 bar", result["results"][0]["search_text"])

@@ -1,13 +1,16 @@
 """Bounded retries and safe diagnostics for external model requests."""
 
+import asyncio
 import logging
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
+
+from .config import Settings
 
 
 logger = logging.getLogger(__name__)
@@ -21,6 +24,15 @@ VISION_ERROR_CODES = {
     "authentication_failed": "VISION_AUTH_FAILED", "quota_exhausted": "VISION_QUOTA_EXHAUSTED",
     "model_not_found": "VISION_MODEL_NOT_FOUND",
 }
+
+
+def http_pool_limits(settings: Settings, *, connection_cap: int | None = None) -> httpx.Limits:
+    maximum = settings.http_max_connections
+    if connection_cap is not None:
+        maximum = min(connection_cap, maximum)
+    return httpx.Limits(max_connections=maximum,
+                        max_keepalive_connections=min(settings.http_keepalive_connections, maximum),
+                        keepalive_expiry=30)
 
 
 class ModelServiceError(Exception):
@@ -73,36 +85,72 @@ def _retry_delay(response: httpx.Response | None, attempt: int) -> float:
     return max(delay, seconds)
 
 
+def _report_failure(stage: str, model: str, attempt: int, started: float, exc: httpx.HTTPError
+                    ) -> tuple[ModelServiceError, httpx.Response | None]:
+    failure = _failure(stage, exc)
+    response = exc.response if isinstance(exc, httpx.HTTPStatusError) else None
+    request_id = (response.headers.get("x-request-id") or response.headers.get("x-siliconcloud-trace-id", "")) if response is not None else ""
+    request_id = re.sub(r"[^a-zA-Z0-9_-]", "", request_id)[:100]
+    logger.warning("Model request failed stage=%s model=%s attempt=%d status=%s error=%s request_id=%s elapsed_ms=%d",
+                   stage, model, attempt, failure.upstream_status, type(exc).__name__, request_id,
+                   round((time.monotonic() - started) * 1000))
+    return failure, response
+
+
+def _retry_allowed(failure: ModelServiceError, attempt: int, deadline: float, delay: float, minimum: float) -> bool:
+    return failure.retryable and attempt < MAX_ATTEMPTS and deadline - time.monotonic() - delay > minimum
+
+
 def request_model(send: Callable[[httpx.Timeout], httpx.Response], *, stage: str, model: str,
                   budget_seconds: float = 60, attempt_timeout: float = 30,
                   min_retry_seconds: float = 0) -> httpx.Response:
     """At most three attempts, with one time budget including retry delays."""
     deadline = time.monotonic() + budget_seconds
-    failure = ModelServiceError(stage, "timeout", LABELS[stage] + "请求超时，请稍后重试。", True)
+    failure = _failure(stage, httpx.ReadTimeout("Model deadline expired"))
     for attempt in range(1, MAX_ATTEMPTS + 1):
         started = time.monotonic()
         remaining = deadline - started
         if remaining <= 0:
             break
-        response = None
         try:
             timeout = httpx.Timeout(min(remaining, attempt_timeout), connect=min(remaining, 5))
             response = send(timeout)
             response.raise_for_status()
             return response
         except httpx.HTTPError as exc:
-            failure = _failure(stage, exc)
-            response = exc.response if isinstance(exc, httpx.HTTPStatusError) else response
-            request_id = (response.headers.get("x-request-id") or response.headers.get("x-siliconcloud-trace-id", "")) if response is not None else ""
-            request_id = re.sub(r"[^a-zA-Z0-9_-]", "", request_id)[:100]
-            logger.warning("Model request failed stage=%s model=%s attempt=%d status=%s error=%s request_id=%s elapsed_ms=%d",
-                           stage, model, attempt, failure.upstream_status, type(exc).__name__, request_id,
-                           round((time.monotonic() - started) * 1000))
+            failure, response = _report_failure(stage, model, attempt, started, exc)
             delay = _retry_delay(response, attempt)
             if response is not None:
                 response.close()
-            if (not failure.retryable or attempt == MAX_ATTEMPTS or
-                    deadline - time.monotonic() - delay <= min_retry_seconds):
+            if not _retry_allowed(failure, attempt, deadline, delay, min_retry_seconds):
                 break
             time.sleep(delay)
+    raise failure from None
+
+
+async def arequest_model(send: Callable[[httpx.Timeout], Awaitable[httpx.Response]], *, stage: str, model: str,
+                         budget_seconds: float = 60, attempt_timeout: float = 30,
+                         min_retry_seconds: float = 0) -> httpx.Response:
+    deadline = time.monotonic() + budget_seconds
+    failure = _failure(stage, httpx.ReadTimeout("Model deadline expired"))
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining <= 0:
+            break
+        try:
+            timeout = httpx.Timeout(min(remaining, attempt_timeout), connect=min(remaining, 5))
+            async with asyncio.timeout(remaining):
+                response = await send(timeout)
+            response.raise_for_status()
+            return response
+        except (httpx.HTTPError, TimeoutError) as exc:
+            error = exc if isinstance(exc, httpx.HTTPError) else httpx.ReadTimeout("Model deadline expired")
+            failure, response = _report_failure(stage, model, attempt, started, error)
+            delay = _retry_delay(response, attempt)
+            if response is not None:
+                await response.aclose()
+            if not _retry_allowed(failure, attempt, deadline, delay, min_retry_seconds):
+                break
+            await asyncio.sleep(delay)
     raise failure from None

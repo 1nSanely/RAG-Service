@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from docx import Document
@@ -102,7 +102,7 @@ class ImageDiagnosticsTests(unittest.TestCase):
     def search_with_verification(self, query, *, image_requested=True, matched_images=(), **fields):
         replies = [vision_reply(content="相关资料见 [1]。"),
                    verification_reply(image_requested=image_requested, matched_images=matched_images)]
-        with patch("rag_service.service.httpx.post", side_effect=replies) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=replies) as post:
             result = self.search(query, mode="answer", **fields)
         self.assertEqual(post.call_count, 2)
         self.assertEqual(result["generation"]["status"], "completed")
@@ -211,7 +211,7 @@ class ImageDiagnosticsTests(unittest.TestCase):
             raw = self.search("NORMALFIG", filters={"types": ["image"]})
             verified = self.search_with_verification("NORMALFIG", matched_images=[1])
             replies = [vision_reply(content="相关资料见 [1]。"), vision_reply(content="{invalid")]
-            with patch("rag_service.service.httpx.post", side_effect=replies):
+            with patch.object(httpx.AsyncClient, "post", side_effect=replies):
                 failed = self.search("NORMALFIG", mode="answer")
         self.assertEqual(text["images"], [])
         self.assertEqual((len(raw["images"]), len(verified["images"])), (1, 1))
@@ -262,14 +262,14 @@ class ImageDiagnosticsTests(unittest.TestCase):
             self.upload(picture("red"), picture("blue"), picture("green"), filename="dogs.docx",
                         paragraphs=[f"DOGTOPIC section {num}" for num in range(6)])
 
-        def rerank(query, texts):
+        def rerank(client, query, texts):
             self.assertEqual(len(texts), 7)
             image = next(i for i, text in enumerate(texts) if "DOGTOPIC picture" in text)
             order = [i for i in range(len(texts)) if i != image]
             order.insert(5, image)
             return [(index, 1 - rank / len(order)) for rank, index in enumerate(order)]
 
-        with patch.object(self.service.reranker, "rank", side_effect=rerank) as rank:
+        with patch.object(self.service.reranker, "arank", side_effect=rerank) as rank:
             result = self.search_with_verification("DOGTOPIC", top_k=5)
         rank.assert_called_once()
         self.assertTrue(result["rerank"]["applied"])
@@ -486,7 +486,7 @@ class ImageDiagnosticsTests(unittest.TestCase):
         self.assertEqual(published["items"][0]["status"], "completed")
 
     def test_failed_sqlite_publication_keeps_staged_milvus_ids_and_exports_invisible(self):
-        index = Mock()
+        index = Mock(asearch=AsyncMock(return_value=[]), aclose=AsyncMock())
         index.collection.return_value = "qa-collection"
         index.collections.return_value = {"qa-collection"}
         index.upsert.return_value = "qa-collection"
@@ -505,9 +505,8 @@ class ImageDiagnosticsTests(unittest.TestCase):
         self.assertEqual(self.images(status)["image_vision"]["abnormal"], 1)
         self.assertEqual(self.search("UNCOMMITTED")["total"], 0)
         [staged] = store.excluded_image_vectors([status["parse_run_id"]])[status["parse_run_id"]]
-        index.search.return_value = []
         self.search("UNCOMMITTED", method="vector")
-        self.assertEqual(index.search.call_args.kwargs["excluded"], {status["parse_run_id"]: [staged]})
+        self.assertEqual(index.asearch.call_args.kwargs["excluded"], {status["parse_run_id"]: [staged]})
         index.delete_chunks.side_effect = None
         store.cleanup_image_vectors(status["parse_run_id"])
         index.delete_chunks.assert_called_with("qa-collection", [staged])

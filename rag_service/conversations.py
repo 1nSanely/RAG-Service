@@ -89,7 +89,8 @@ class ConversationStore:
                               (user_id, conversation_id)).rowcount:
                 raise ConversationNotFound("对话不存在或已删除")
 
-    def begin_turn(self, user_id: str, conversation_id: str, turn_id: str, request: SearchRequest) -> None:
+    def begin_turn(self, user_id: str, conversation_id: str, turn_id: str, request: SearchRequest, *,
+                   instance_id: str) -> None:
         try:
             with self.store.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -99,9 +100,9 @@ class ConversationStore:
                 self.store.require_knowledge_base(conversation["knowledge_base_id"], db)
                 timestamp = now()
                 db.execute("""
-                    INSERT INTO conversation_turns(id,conversation_id,request,status,created_at)
-                    VALUES (?,?,?,'pending',?)
-                """, (turn_id, conversation_id, request.model_dump_json(), timestamp))
+                    INSERT INTO conversation_turns(id,conversation_id,request,status,created_at,instance_id)
+                    VALUES (?,?,?,'pending',?,?)
+                """, (turn_id, conversation_id, request.model_dump_json(), timestamp, instance_id))
                 db.execute("UPDATE conversations SET updated_at=? WHERE id=?", (timestamp, conversation_id))
         except sqlite3.IntegrityError as exc:
             raise ConversationConflict("本次检索已提交，请刷新查看进度") from exc

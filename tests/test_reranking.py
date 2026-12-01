@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import httpx
 from fastapi.testclient import TestClient
+from starlette.concurrency import run_in_threadpool
 
 from rag_service.api import create_app
 from rag_service.config import Settings
@@ -120,7 +121,7 @@ class RerankServiceTests(unittest.TestCase):
     def test_rerank_happens_before_top_k_and_keeps_recall_provenance(self):
         baseline = self.search(rerank=False, top_k=20)
         self.assertGreater(len(baseline["results"]), 3)
-        with patch("rag_service.reranking.httpx.post", side_effect=self.reversed_response) as post, patch.object(self.client.app.state.service.embedder, "embed", side_effect=AssertionError("BM25 does not embed")):
+        with patch.object(httpx.AsyncClient, "post", side_effect=self.reversed_response) as post, patch.object(self.client.app.state.service.embedder, "aembed", side_effect=AssertionError("BM25 does not embed")):
             result = self.search(top_k=1)
         self.assertEqual(len(post.call_args.kwargs["json"]["documents"]), 3)
         hit = result["results"][0]
@@ -136,7 +137,7 @@ class RerankServiceTests(unittest.TestCase):
         self.assertFalse(result["retrieval"]["embedding_used"])
 
     def test_rerank_can_be_disabled_and_empty_results_skip_model_calls(self):
-        with patch("rag_service.reranking.httpx.post", side_effect=AssertionError("Must skip rerank")):
+        with patch.object(httpx.AsyncClient, "post", side_effect=AssertionError("Must skip rerank")):
             disabled = self.search(rerank=False)
             empty = self.search(query="NOTFOUNDXYZ7842")
         self.assertEqual(disabled["rerank"]["status"], "disabled")
@@ -145,7 +146,7 @@ class RerankServiceTests(unittest.TestCase):
         self.assertEqual(empty["total"], 0)
 
     def test_candidate_pool_expands_to_cover_top_k(self):
-        with patch("rag_service.reranking.httpx.post", side_effect=self.reversed_response) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=self.reversed_response) as post:
             result = self.search(top_k=10, candidate_k=1)
         self.assertEqual(result["rerank"]["candidate_limit"], 10)
         self.assertGreater(len(post.call_args.kwargs["json"]["documents"]), 3)
@@ -154,7 +155,7 @@ class RerankServiceTests(unittest.TestCase):
     def test_scope_and_type_filters_apply_before_external_rerank(self):
         self.client.post("/v1/knowledge-bases", json={"id": "other", "name": "其他库"})
         self.upload(word_bytes("OTHER_SCOPE_MARKER 冷却系统。"), knowledge_base_id="other")
-        with patch("rag_service.reranking.httpx.post", side_effect=self.reversed_response) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=self.reversed_response) as post:
             result = self.search(filters={"document_ids": [self.document["document_id"]], "types": ["table"]})
         documents = post.call_args.kwargs["json"]["documents"]
         self.assertTrue(all("OTHER_SCOPE_MARKER" not in text for text in documents))
@@ -162,7 +163,7 @@ class RerankServiceTests(unittest.TestCase):
 
     def test_failure_returns_original_order_with_an_explicit_warning(self):
         baseline = self.search(rerank=False, top_k=2)
-        with patch("rag_service.reranking.httpx.post", side_effect=lambda *args, **kwargs: reply(status=503)), patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(httpx.AsyncClient, "post", side_effect=lambda *args, **kwargs: reply(status=503)), patch("rag_service.model_gateway.asyncio.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             result = self.search(top_k=2)
         self.assertEqual([hit["chunk_id"] for hit in result["results"]], [hit["chunk_id"] for hit in baseline["results"]])
         self.assertEqual(result["rerank"]["status"], "failed")
@@ -175,29 +176,33 @@ class RerankServiceTests(unittest.TestCase):
         service.settings = replace(self.settings, rerank_candidate_k=30)
         calls = []
         def respond(url, **kwargs):
-            calls.append((url, kwargs["json"]))
             if url.endswith("/rerank"):
                 documents = kwargs["json"]["documents"]
                 return reply([{"index": index, "relevance_score": .99 if "工程图" in text else .01} for index, text in enumerate(documents)])
-            evidence = json.loads(kwargs["json"]["messages"][1]["content"][0]["text"])
+            body = json.loads(kwargs["content"])
+            calls.append(body)
+            evidence = json.loads(body["messages"][1]["content"][0]["text"])
             if "draft" in evidence:
                 return verification_reply(matched_images=[1])
             return reply(body={"choices": [{"message": {"content": "可参考工程图 [1] 与说明 [2]。"}}]})
-        with patch("rag_service.reranking.httpx.post", side_effect=respond):
+        with patch.object(httpx.AsyncClient, "post", side_effect=respond):
             result = self.search(top_k=2, mode="answer")
         self.assertEqual(result["results"][0]["elements"][0]["type"], "image")
         self.assertEqual(result["images"][0]["citation_number"], 1)
         self.assertEqual(result["images"][0]["chunk_id"], result["results"][0]["chunk_id"])
         self.assertEqual(result["citations"][0]["chunk_id"], result["results"][0]["chunk_id"])
-        context = json.loads(calls[-1][1]["messages"][1]["content"][0]["text"])
+        context = json.loads(calls[-1]["messages"][1]["content"][0]["text"])
         self.assertEqual(context["sources"][0]["images"][0]["asset_id"], result["images"][0]["asset_id"])
 
     def test_deletion_during_rerank_does_not_return_stale_results(self):
-        def delete_then_respond(url, **kwargs):
-            response = self.client.delete(f"/v1/documents/{self.document['document_id']}", params={"knowledge_base_id": "default", "confirm": self.document["document_id"]})
+        async def delete_then_respond(url, **kwargs):
+            response = await run_in_threadpool(
+                self.client.delete, f"/v1/documents/{self.document['document_id']}",
+                params={"knowledge_base_id": "default", "confirm": self.document["document_id"]},
+            )
             self.assertEqual(response.status_code, 200)
             return self.reversed_response(url, **kwargs)
-        with patch("rag_service.reranking.httpx.post", side_effect=delete_then_respond):
+        with patch.object(httpx.AsyncClient, "post", side_effect=delete_then_respond):
             result = self.search()
         self.assertTrue(result["rerank"]["applied"])
         self.assertEqual(result["results"], [])

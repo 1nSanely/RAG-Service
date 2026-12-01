@@ -65,31 +65,36 @@ class SourceImageTests(unittest.TestCase):
         self.assertEqual(response.content, PNG)
         self.assertEqual(response.headers["content-type"], "image/png")
 
-    def test_answer_instructs_the_model_to_cite_real_images_and_removes_fabricated_urls(self):
+    def test_draft_uses_descriptions_and_only_verification_receives_image_pixels(self):
         reply = self.reply(text="图片对应资料 [1]。\n![image1.png](https://example.com/image1.png)")
         review = verification_reply(image_requested=True, matched_images=[1])
-        with patch("rag_service.service.httpx.post", side_effect=[reply, review]) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=[reply, review]) as post:
             result = self.search(mode="answer")
         self.assertEqual(result["generation"]["status"], "completed")
         self.assertNotIn("example.com", result["answer"])
         self.assertEqual(result["verification"], {"status": "supported", "checked_images": 1, "matched_images": 1})
         self.assertEqual(result["citations"][0]["number"], 1)
-        body = post.call_args_list[0].kwargs["json"]
+        body = json.loads(post.call_args_list[0].kwargs["content"])
         self.assertIn("不得编造图片网址", body["messages"][0]["content"])
         content = body["messages"][1]["content"]
+        self.assertEqual([part["type"] for part in content], ["text"])
         source = json.loads(content[0]["text"])["sources"][0]
         self.assertEqual(source["images"][0]["asset_id"], result["images"][0]["asset_id"])
-        self.assertEqual(source["text"], "")
-        self.assertNotIn("caption", source["images"][0])
+        self.assertIn("冷却系统工程图", source["text"])
+        self.assertIn("caption", source["images"][0])
         self.assertIn("冷却系统工程图", result["results"][0]["search_text"])
         self.assertEqual(result["images"][0]["caption"], "文档原图")
-        self.assertTrue(content[2]["image_url"]["url"].startswith("data:image/png;base64,"))
-        verification_content = post.call_args.kwargs["json"]["messages"][1]["content"]
-        self.assertEqual(verification_content[2], content[2])
+        verification_content = json.loads(post.call_args.kwargs["content"])["messages"][1]["content"]
+        self.assertEqual([part["type"] for part in verification_content], ["text", "text", "image_url"])
+        self.assertTrue(verification_content[2]["image_url"]["url"].startswith("data:image/png;base64,"))
+        verified_source = json.loads(verification_content[0]["text"])["sources"][0]
+        self.assertEqual(verified_source["text"], "")
+        self.assertEqual(verified_source["images"][0]["image_number"], 1)
+        self.assertNotIn("caption", verified_source["images"][0])
 
     def test_answer_omits_images_rejected_by_visual_verification(self):
         review = verification_reply(status="insufficient", image_requested=True)
-        with patch("rag_service.service.httpx.post", side_effect=[self.reply(), review]):
+        with patch.object(httpx.AsyncClient, "post", side_effect=[self.reply(), review]):
             result = self.search(mode="answer")
         self.assertEqual(result["verification"], {"status": "insufficient", "checked_images": 1, "matched_images": 0})
         self.assertEqual(result["images"], [])
@@ -100,14 +105,14 @@ class SourceImageTests(unittest.TestCase):
 
     def test_verification_cannot_accept_an_image_whose_pixels_were_not_sent(self):
         review = verification_reply(image_requested=True, matched_images=[1])
-        with patch.object(self.service.store.files, "size", return_value=10 * 1024 * 1024), patch("rag_service.service.httpx.post", side_effect=[self.reply(), review]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(self.service.store.files, "size", return_value=10 * 1024 * 1024), patch.object(httpx.AsyncClient, "post", side_effect=[self.reply(), review]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             result = self.search(mode="answer")
         self.assertEqual(result["generation"]["error"]["stage"], "verification")
         self.assertEqual(result["images"], [])
         self.assertTrue(result["results"])
 
     def test_verification_failure_with_image_filter_does_not_count_as_rejection(self):
-        with patch("rag_service.service.httpx.post", side_effect=[self.reply(), self.reply(text="{invalid")]), \
+        with patch.object(httpx.AsyncClient, "post", side_effect=[self.reply(), self.reply(text="{invalid")]), \
                 self.assertLogs("rag_service.model_gateway", level="WARNING"):
             result = self.search(mode="answer")
         self.assertEqual(result["generation"]["status"], "failed")
@@ -154,7 +159,7 @@ class SourceImageTests(unittest.TestCase):
         self.assertIn("格式暂不支持展示", diagnostics["summary"])
 
     def test_generation_failure_keeps_images_available(self):
-        with patch("rag_service.service.httpx.post", side_effect=lambda *args, **kwargs: self.reply(503)), patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(httpx.AsyncClient, "post", side_effect=lambda *args, **kwargs: self.reply(503)), patch("rag_service.model_gateway.asyncio.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             result = self.search(mode="answer")
         self.assertEqual(result["generation"]["status"], "failed")
         self.assertEqual(len(result["images"]), 1)

@@ -126,7 +126,7 @@ class SearchModelFailureTests(unittest.TestCase):
         return self.client.post("/v1/search", json={"query": "冷却水温", "mode": "answer", **fields})
 
     def test_transient_generation_error_recovers_automatically(self):
-        with patch("rag_service.service.httpx.post", side_effect=[reply(503), reply(), verification_reply()]) as post, patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(httpx.AsyncClient, "post", side_effect=[reply(503), reply(), verification_reply()]) as post, patch("rag_service.model_gateway.asyncio.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             response = self.search()
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["generation"]["status"], "completed")
@@ -137,9 +137,9 @@ class SearchModelFailureTests(unittest.TestCase):
         draft = reply(body={"choices": [{"message": {"content": "功率为 25 W。[1]"}}]})
         verified_answer = "功率为 2.5 kW。[1]"
         review = verification_reply(status="revised", answer=verified_answer)
-        with patch("rag_service.service.httpx.post", side_effect=[draft, review]) as post:
+        with patch.object(httpx.AsyncClient, "post", side_effect=[draft, review]) as post:
             result = self.search(query="功率", retrieval_method="bm25", top_k=1).json()
-        evidence = json.loads(post.call_args.kwargs["json"]["messages"][1]["content"][0]["text"])
+        evidence = json.loads(json.loads(post.call_args.kwargs["content"])["messages"][1]["content"][0]["text"])
         self.assertEqual(evidence["draft"], "功率为 25 W。[1]")
         self.assertIn("2.5 kW", evidence["sources"][0]["text"])
         self.assertEqual(result["verification"]["status"], "revised")
@@ -147,7 +147,7 @@ class SearchModelFailureTests(unittest.TestCase):
         self.assertEqual(result["citations"][0]["chunk_id"], result["results"][0]["chunk_id"])
 
     def test_verification_withholds_answer_when_evidence_is_insufficient(self):
-        with patch("rag_service.service.httpx.post", side_effect=[reply(), verification_reply(status="insufficient")]):
+        with patch.object(httpx.AsyncClient, "post", side_effect=[reply(), verification_reply(status="insufficient")]):
             result = self.search().json()
         self.assertEqual(result["verification"]["status"], "insufficient")
         self.assertIn("资料不足", result["answer"])
@@ -157,7 +157,7 @@ class SearchModelFailureTests(unittest.TestCase):
     def test_failed_or_invalid_verification_keeps_sources_and_withholds_draft(self):
         failures = [reply(401), reply(), verification_reply(status="revised", answer="错误引用 [99]")]
         for failure in failures:
-            with self.subTest(failure=failure.status_code), patch("rag_service.service.httpx.post", side_effect=[reply(), failure]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+            with self.subTest(failure=failure.status_code), patch.object(httpx.AsyncClient, "post", side_effect=[reply(), failure]), self.assertLogs("rag_service.model_gateway", level="WARNING"):
                 result = self.search().json()
                 self.assertEqual(result["generation"]["status"], "failed")
                 self.assertEqual(result["generation"]["error"]["stage"], "verification")
@@ -167,7 +167,7 @@ class SearchModelFailureTests(unittest.TestCase):
                 self.assertGreater(result["total"], 0)
 
     def test_generation_failure_preserves_retrieved_sources_and_reports_stage(self):
-        with patch("rag_service.service.httpx.post", side_effect=lambda *args, **kwargs: reply(503)) as post, patch("rag_service.model_gateway.time.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(httpx.AsyncClient, "post", side_effect=lambda *args, **kwargs: reply(503)) as post, patch("rag_service.model_gateway.asyncio.sleep"), self.assertLogs("rag_service.model_gateway", level="WARNING"):
             response = self.search()
         self.assertEqual(response.status_code, 200)
         result = response.json()
@@ -182,7 +182,7 @@ class SearchModelFailureTests(unittest.TestCase):
 
     def test_invalid_generation_response_preserves_sources_without_inventing_citations(self):
         for body in ({"choices": []}, {"choices": [{"message": {"content": None}}]}, {"choices": [{"message": {"content": "没有引用"}}]}, {"choices": [{"message": {"content": "错误引用 [99]"}}]}):
-            with self.subTest(body=body), patch("rag_service.service.httpx.post", return_value=reply(body=body)), self.assertLogs("rag_service.model_gateway", level="WARNING"):
+            with self.subTest(body=body), patch.object(httpx.AsyncClient, "post", return_value=reply(body=body)), self.assertLogs("rag_service.model_gateway", level="WARNING"):
                 result = self.search().json()
                 self.assertEqual(result["generation"]["error"]["code"], "invalid_response")
                 self.assertGreater(result["total"], 0)
@@ -191,7 +191,7 @@ class SearchModelFailureTests(unittest.TestCase):
 
     def test_embedding_failure_falls_back_to_bm25_with_explicit_provenance(self):
         error = ModelServiceError("embedding", "timeout", "嵌入模型请求超时，请稍后重试。", True)
-        with patch.object(self.client.app.state.service.embedder, "embed", side_effect=error):
+        with patch.object(self.client.app.state.service.embedder, "aembed", side_effect=error):
             response = self.search(mode="search")
         self.assertEqual(response.status_code, 200)
         result = response.json()
@@ -204,7 +204,7 @@ class SearchModelFailureTests(unittest.TestCase):
 
     def test_vector_failure_and_hybrid_without_keyword_matches_are_explicit_errors(self):
         error = ModelServiceError("embedding", "authentication_failed", "嵌入模型认证失败。", False, 401)
-        with patch.object(self.client.app.state.service.embedder, "embed", side_effect=error):
+        with patch.object(self.client.app.state.service.embedder, "aembed", side_effect=error):
             for fields in ({"retrieval_method": "vector"}, {"retrieval_method": "hybrid", "query": "UNMATCHEDXYZ123"}):
                 with self.subTest(fields=fields):
                     response = self.search(mode="search", **fields)
@@ -213,7 +213,7 @@ class SearchModelFailureTests(unittest.TestCase):
                     self.assertEqual(response.json()["detail"]["upstream_status"], 401)
 
     def test_bm25_does_not_call_embedding_when_generator_is_unavailable(self):
-        with patch.object(self.client.app.state.service.embedder, "embed", side_effect=AssertionError("No embedding")), patch("rag_service.service.httpx.post", return_value=reply(401)) as post, self.assertLogs("rag_service.model_gateway", level="WARNING"):
+        with patch.object(self.client.app.state.service.embedder, "aembed", side_effect=AssertionError("No embedding")), patch.object(httpx.AsyncClient, "post", return_value=reply(401)) as post, self.assertLogs("rag_service.model_gateway", level="WARNING"):
             result = self.search(retrieval_method="bm25").json()
         self.assertFalse(result["retrieval"]["embedding_used"])
         self.assertGreater(result["total"], 0)

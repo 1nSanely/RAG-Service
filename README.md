@@ -48,6 +48,7 @@ Linux 上可用 `python3 scripts/init_storage_env.py` 生成凭证。MinIO 镜�
 | `RAG_DOCKER_ENV_FILE` | `.env.docker` | 容器专用的可选环境变量文件 |
 | `RAG_STORAGE_ENV_FILE` | `./data/storage.env` | 初始化脚本生成的对象存储凭证文件 |
 | `RAG_WORKER_COUNT` | `2` | Docker Compose 中独立解析 Worker 的进程数 |
+| `RAG_API_WORKERS` | `1` | 每个 `rag` 容器的 API 进程数，在 `.env.docker` 中设置 |
 
 容器默认使用本地文本向量。需要接入云模型时，将对应的模型配置写入 `.env.docker`，再执行 `docker compose up -d` 应用配置。用 `docker compose logs rag` 查看运行日志，用 `docker compose stop` 停止服务并保留命名卷。
 
@@ -79,6 +80,32 @@ docker compose ps
 ```
 
 `/health` 的 `worker_count` 显示当前可领取任务的 Worker 进程数。任务接口提供 `created_at`、最近一次开始处理的 `started_at` 和 `updated_at`。对没有重试的新任务，可用 `started_at - created_at` 计算排队时间。`indexed` 时的 `updated_at` 表示索引发布时刻。
+
+### 扩展检索与向量索引
+
+默认 Compose 由 `rag-init` 同步共享存储和索引，初始化成功后启动 API。`rag-init` 退出码为 0 表示正常完成。可以在 `.env.docker` 中设置 `RAG_API_WORKERS=2` 或 `4`，再通过 `docker compose up -d --wait` 应用。每个进程独立维护连接池与缓存，例如两个进程各设置 `RAG_SNAPSHOT_CACHE_MAX_MB=64` 时总缓存预算约为 128 MiB。`/health` 的 `api_workers` 表示单容器配置的 API 进程数。
+
+也可在单台 Docker 宿主机上启动多个 `rag` 容器，由 Nginx 统一监听原工作台端口。所有容器共享同一个数据卷，扩容时按容器数与每容器进程数计算缓存预算。
+
+```powershell
+docker compose -f compose.yaml -f compose.prod.yaml up -d --wait --scale rag=3
+```
+
+Milvus 默认创建 FLAT 索引并使用 Bounded 一致性。设置 `RAG_MILVUS_INDEX_TYPE=HNSW` 后，初始化服务从 SQLite 的向量副本建立新集合。每个活动批次在目标集合中可查后才切换，旧集合可以保留用于回退。HNSW 支持通过 `RAG_MILVUS_HNSW_M`、`RAG_MILVUS_HNSW_EF_CONSTRUCTION` 和 `RAG_MILVUS_HNSW_EF` 调整图索引和查询开销。HNSW 下，显式限定文档且分块很少时使用 SQLite 向量副本精确计算余弦相似度，检索详情的 `vector_strategy` 为 `sqlite_exact_filtered`。设置 `RAG_MILVUS_CONSISTENCY_LEVEL=Strong` 可要求纯向量检索立即看到刚发布的向量。Bounded 下，新向量可有短暂可见延迟，BM25 在 SQLite 发布时即可命中。
+
+同版本服务运行时可预先重建目标索引。重建报告中的 `busy_runs` 表示此次仍在进行图片重试的批次数，可在重试完成后再次运行命令。
+
+```powershell
+docker compose exec -T -e RAG_MILVUS_INDEX_TYPE=HNSW rag python -m rag_service.rebuild_vectors
+```
+
+主动删除旧集合时，先停止共享数据卷的 API 和解析 Worker，再使用维护命令。维护命令保留活动批次有引用的集合。
+
+```powershell
+docker compose stop rag rag-worker
+docker compose run --rm --no-deps rag-init python -m rag_service.rebuild_vectors --drop-unused
+docker compose up -d --wait
+```
 
 ### 从挂载目录增量入库
 
